@@ -115,7 +115,7 @@ describe('Phase 4.2 — crash re-entry (synthesis-only rerun)', () => {
 		);
 		expect(resolverSource).toContain('await pool.destroy()');
 		expect(resolverSource).toContain('const freshPool = ResolverPool.tryCreate');
-		expect(resolverSource).toContain('await freshPool.ready()');
+		expect(resolverSource).toContain('freshPool.ready()');
 		expect(poolSource).toContain('if (this.failed) throw this.failed');
 	});
 
@@ -208,6 +208,6 @@ function emit() { bus.emit('tick'); }
 		);
 		// The age-AND-liveness short-circuit is gone; liveness is primary.
 		expect(src).not.toMatch(/lockAge < FileLock\.STALE_TIMEOUT_MS && !isNaN\(pid\) && this\.isProcessAlive\(pid\)/);
-		expect(src).toMatch(/!isNaN\(pid\) && this\.isProcessAlive\(pid\)/);
+		expect(src).toMatch(/return this\.isProcessAlive\(pid\) \? \{ state: 'held', pid \} : \{ state: 'stale' \}/);
 	});
 });

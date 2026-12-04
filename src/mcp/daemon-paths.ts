@@ -26,20 +26,35 @@
  * daemon binds the first that works (relocating past a capability error); the
  * proxy connects the first that answers. Both walk the SAME list, so they still
  * converge on whichever the daemon bound with zero coordination.
+ *
+ * Third special-case (#3417): a folder other users can write to. The prompt
+ * hook refuses a socket there, since they could put their own in its place
+ * (`isDaemonSocketFolderPrivate`), and `.codegraph/` is such a folder under a
+ * umask of 0002, the default where each user has a private group. The daemon
+ * skips the in-project candidate then (`getDaemonBindCandidates`) and binds
+ * the tmpdir one, which whoever connects finds by walking the same list.
  */
 
-import * as crypto from 'crypto';
+import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
-import { getCodeGraphDir } from '../directory';
+import { canonicalProjectRoot, getCodeGraphDir } from '../directory';
 
 /** Soft upper bound for in-project socket paths. */
 const POSIX_SOCKET_PATH_LIMIT = 100;
 
-/** Short stable identifier for a project root — used in tmpdir/pipe names. */
+/**
+ * Short stable identifier for a project root — used in tmpdir/pipe names.
+ *
+ * Hashed over {@link canonicalProjectRoot}, never a raw `path.resolve`: the key
+ * is a rendezvous, so every spelling of one directory must land on one name or
+ * a proxy probes a pipe the running daemon never bound (see that function).
+ */
 function projectHash(projectRoot: string): string {
-  return crypto.createHash('sha256').update(path.resolve(projectRoot)).digest('hex').slice(0, 16);
+  // `crypto` is the slowest builtin to load, and every CLI command loads this file.
+  const { createHash } = require('crypto') as typeof import('crypto');
+  return createHash('sha256').update(canonicalProjectRoot(projectRoot)).digest('hex').slice(0, 16);
 }
 
 /**
@@ -78,15 +93,67 @@ export function getDaemonSocketCandidates(projectRoot: string): string[] {
 }
 
 /**
- * The PREFERRED (primary) socket path — candidate 0. Use this only where a
- * single representative path is wanted (the lockfile's informational
- * `socketPath` field, status display). For binding/connecting, walk the full
- * {@link getDaemonSocketCandidates} list — the daemon may bind a fallback when
- * candidate 0 is unusable.
+ * Whether a socket in `folder` can only be the one its owner put there: the
+ * folder is this user's or root's, and no one else can write to it unless a
+ * sticky bit keeps each file for its owner to remove, as `/tmp` has. Anyone
+ * who can write to a folder without one can move a socket aside and listen in
+ * its place, and the folder's owner can remove any file in it. False for a
+ * folder that can't be read. A Windows named pipe is in no folder.
+ *
+ * The prompt hook asks this of the folder of a socket before it connects, and
+ * the daemon of the in-project folder before it binds there, so the two agree
+ * on where the daemon is ({@link getDaemonBindCandidates}).
+ */
+export function isDaemonSocketFolderPrivate(folder: string): boolean {
+  if (process.platform === 'win32') return true;
+  try {
+    const uid = process.getuid?.();
+    const stat = fs.statSync(folder);
+    const othersCanReplace = (stat.mode & 0o022) !== 0 && (stat.mode & 0o1000) === 0;
+    return (stat.uid === uid || stat.uid === 0) && !othersCanReplace;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The candidates the daemon binds, most-preferred first: those of {@link
+ * getDaemonSocketCandidates}, without the in-project path when its folder is
+ * there and other users can write to it (#3417). `codegraph init` creates
+ * `.codegraph/` with the mode the umask gives it, group-writable under 0002,
+ * and the prompt hook refuses a socket in such a folder, so a daemon bound
+ * there was one the hook never asked. Skipped like a path too long to bind,
+ * the tmpdir candidate is the one bound: `/tmp` has the sticky bit, and the
+ * hook and the proxy reach it by walking the full list.
+ *
+ * Only the daemon's bind reads this. Whoever connects or cleans up walks every
+ * candidate, so a daemon bound in the project before the folder's mode changed
+ * is still found. A folder that is not there yet has no mode to judge.
+ */
+export function getDaemonBindCandidates(projectRoot: string): string[] {
+  const candidates = getDaemonSocketCandidates(projectRoot);
+  if (process.platform === 'win32' || candidates.length < 2) return candidates;
+  const folder = path.dirname(candidates[0]!);
+  return !fs.existsSync(folder) || isDaemonSocketFolderPrivate(folder) ? candidates : candidates.slice(1);
+}
+
+/**
+ * The PREFERRED (primary) socket path: the first the daemon tries to bind.
+ * Use this only where a single representative path is wanted (the lockfile's
+ * informational `socketPath` field, status display). For connecting, walk the
+ * full {@link getDaemonSocketCandidates} list — the daemon may bind a fallback
+ * when its first candidate is unusable.
  */
 export function getDaemonSocketPath(projectRoot: string): string {
   // The candidate list is never empty (≥1 on every platform), so [0] is safe.
-  return getDaemonSocketCandidates(projectRoot)[0]!;
+  return getDaemonBindCandidates(projectRoot)[0]!;
+}
+
+/** Whether `CODEGRAPH_NO_DAEMON` was set to a truthy value. */
+export function daemonOptOutSet(): boolean {
+  const raw = process.env.CODEGRAPH_NO_DAEMON;
+  if (!raw) return false;
+  return raw !== '0' && raw.toLowerCase() !== 'false';
 }
 
 /** Absolute path to the daemon pid lockfile for `projectRoot`. */
@@ -102,13 +169,23 @@ export interface DaemonLockInfo {
   startedAt: number;
 }
 
+/** Whether a lock record contains enough identity data for a socket hello. */
+export function canProbeDaemonIdentity(info: DaemonLockInfo): boolean {
+  return (
+    Number.isInteger(info.pid) &&
+    info.pid > 0 &&
+    typeof info.socketPath === 'string' &&
+    info.socketPath.length > 0
+  );
+}
+
 /**
  * Verify that the process named by a lockfile is the CodeGraph daemon serving
  * its socket. A bare PID liveness probe is insufficient because OSes reuse PIDs
  * after an OOM/SIGKILL (#1553).
  */
 export function probeDaemonIdentity(info: DaemonLockInfo, timeoutMs = 1_000): Promise<boolean> {
-  if (!Number.isInteger(info.pid) || info.pid <= 0 || !info.socketPath) return Promise.resolve(false);
+  if (!canProbeDaemonIdentity(info)) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
     let socket: net.Socket;
     let buffer = '';
@@ -178,12 +255,12 @@ export function decodeLockInfo(raw: string): DaemonLockInfo | null {
     ) {
       return parsed as DaemonLockInfo;
     }
-    return null;
   } catch {
     // Fall through to legacy plain-pid handling.
   }
+  if (!/^[1-9]\d*$/.test(trimmed)) return null;
   const pid = Number(trimmed);
-  if (Number.isFinite(pid) && pid > 0) {
+  if (Number.isSafeInteger(pid)) {
     return { pid, version: 'unknown', socketPath: '', startedAt: 0 };
   }
   return null;

@@ -104,7 +104,7 @@ pub const NODE_KINDS: [&str; 23] = [
 ];
 
 /// Mirror of EDGE_KINDS in src/types.ts — order is the wire contract.
-pub const EDGE_KINDS: [&str; 12] = [
+pub const EDGE_KINDS: [&str; 13] = [
     "contains",
     "calls",
     "imports",
@@ -117,6 +117,7 @@ pub const EDGE_KINDS: [&str; 12] = [
     "instantiates",
     "overrides",
     "decorates",
+    "navigates",
 ];
 
 /// ReferenceKind code for the internal-only `function_ref` (#756).
@@ -293,6 +294,15 @@ impl Tables {
         let idx = self.node_count;
         self.node_count += 1;
         idx
+    }
+
+    /// Set the `extraJson` of a node row already written: what is known of a
+    /// node only after the nodes under it are made (its listed members, #3408).
+    pub fn set_node_extra_json(&mut self, row: u32, extra_json: StrRef) {
+        // The str slot at byte 84 of the row (see the layout at the top).
+        let at = row as usize * NODE_ROW_SIZE + 84;
+        self.nodes[at..at + 4].copy_from_slice(&extra_json.0.to_le_bytes());
+        self.nodes[at + 4..at + 8].copy_from_slice(&extra_json.1.to_le_bytes());
     }
 
     pub fn push_edge(&mut self, r: &EdgeRow) {

@@ -29,6 +29,9 @@
 
 import { Worker } from 'worker_threads';
 import type { Language, ExtractionResult } from '../types';
+import { DEFAULT_PARSE_TIMEOUT_MS, resolveParseBudgetMs } from './parse-budget';
+
+export { resolveParseBudgetMs, resolveParseTimeoutMs } from './parse-budget';
 
 /**
  * Minimal worker surface the pool drives — satisfied by a real `worker_threads`
@@ -59,10 +62,16 @@ const DEFAULT_PARSE_POOL_CAP = 8;
 const MAX_PARSE_POOL_SIZE = 16;
 /** Parses a worker performs before it's recycled to reclaim WASM heap. */
 const DEFAULT_RECYCLE_INTERVAL = 250;
-/** Base per-parse timeout; scaled up for large files by the caller's formula. */
-const DEFAULT_PARSE_TIMEOUT_MS = 10_000;
-/** Keep the default large-file budget bounded; the hard-kill window is 3× this. */
-const MAX_SCALED_PARSE_TIMEOUT_MS = 20_000;
+/** Time an average file takes to parse, in ms, until a run has measured its own. */
+const TYPICAL_PARSE_MS = 3.5;
+/** Parses to measure before trusting them. A worker's first isn't measured: it runs cold. */
+const PARSES_TO_MEASURE = 8;
+/**
+ * What a further worker has to save, in ms of the run's wall clock, to be worth
+ * starting. A start costs about 150 ms of CPU, so a run gives up at most about
+ * 40 ms for the CPU and memory of a worker it does without.
+ */
+const WORKER_WORTH_MS = 40;
 /**
  * A worker is only killed once a parse has gone this many × its budget with no
  * result. The base timer firing is NOT proof the parse is still running: after
@@ -75,6 +84,16 @@ const MAX_SCALED_PARSE_TIMEOUT_MS = 20_000;
  * only a worker that stays silent the whole window is treated as hung.
  */
 const HARD_KILL_MULTIPLIER = 3;
+/**
+ * How long `destroy()` waits for a worker that is still starting up — loading
+ * its modules, then its grammars — before terminating it anyway. Terminating a
+ * worker while it is still loading its modules can take the whole process down
+ * with an access violation (0xC0000005, seen on Windows): a pool torn down
+ * right after a short index often has a late-spawned worker in exactly that
+ * state. A start finishes in well under a second normally and a few seconds
+ * under heavy load; the cap only bounds a start that is wedged.
+ */
+const GRAMMAR_LOAD_SETTLE_MS = 15_000;
 /**
  * Max workers cold-starting at once. A worker's cold start is heavy (module load
  * + grammar WASM compile); starting the whole pool simultaneously thrashes CPU.
@@ -98,30 +117,6 @@ const CRASH_BUDGET = 100;
  *   - unset / blank / non-numeric → `clamp(cores - 1, 1, 8)` (leave a core for
  *     the main thread + UI; never zero — parsing always needs a worker).
  */
-/**
- * Resolve the base per-parse timeout from the `CODEGRAPH_PARSE_TIMEOUT_MS`
- * override. Slow storage (HDD, network folders) can need a larger budget; a
- * non-numeric / non-positive value falls back to the default (10s).
- */
-export function resolveParseTimeoutMs(envVal: string | undefined): number {
-  if (envVal !== undefined && envVal !== '') {
-    const n = Number(envVal);
-    if (Number.isFinite(n) && n > 0) return Math.floor(n);
-  }
-  return DEFAULT_PARSE_TIMEOUT_MS;
-}
-
-/**
- * Per-file soft timeout. Size scaling helps legitimate large sources, but an
- * uncapped linear budget gave data-only headers near the 1 MiB file limit a
- * 4.5–5 minute hard-kill window (#1555). Explicit larger base overrides remain
- * respected for slow storage.
- */
-export function resolveParseBudgetMs(baseMs: number, contentLength: number): number {
-  const scaled = baseMs + Math.floor(contentLength / 100_000) * 10_000;
-  return Math.min(scaled, Math.max(baseMs, MAX_SCALED_PARSE_TIMEOUT_MS));
-}
-
 export function resolveParsePoolSize(envVal: string | undefined, cpuCount: number): number {
   if (envVal !== undefined && envVal !== '') {
     const n = Number(envVal);
@@ -131,6 +126,31 @@ export function resolveParsePoolSize(envVal: string | undefined, cpuCount: numbe
     // non-numeric / negative → fall through to the default
   }
   return Math.max(1, Math.min(cpuCount - 1, DEFAULT_PARSE_POOL_CAP));
+}
+
+/**
+ * How many workers `parseMs` of parsing is worth. W workers take parseMs / W,
+ * so one more saves about parseMs / W², and past that it only costs. A small
+ * project's few hundred ms of parsing is done sooner than most of the pool could
+ * start: 4 workers index a 150-file repo as fast as 8, with a third less CPU
+ * and memory.
+ */
+export function workersWorthStarting(parseMs: number, maxSize: number): number {
+  return Math.max(1, Math.min(maxSize, Math.ceil(Math.sqrt(parseMs / WORKER_WORTH_MS))));
+}
+
+/**
+ * How many files a worker may run ahead of the ordered commit. Once the window
+ * is out, every worker waits for the file at the commit cursor, so one slow file
+ * stops them all: at 2 a worker, rocksdb's sat idle for half their time. A file
+ * waiting its turn holds its text and its results, which a window of this size
+ * keeps to a few MB on any ordinary project.
+ */
+const PARSE_WINDOW_PER_WORKER = 8;
+
+/** How many files may be out at once: being parsed, or parsed and waiting their turn to commit. */
+export function parseWindowSize(poolSize: number): number {
+  return poolSize * PARSE_WINDOW_PER_WORKER;
 }
 
 interface ParseJob {
@@ -169,8 +189,17 @@ export interface ParseWorkerPoolOptions {
   parseTimeoutMs?: number;
   /** Worker factory (tests inject a fake). Defaults to a real `worker_threads` Worker. */
   createWorker?: () => ParsePoolWorker;
+  /** How long destroy() waits on a worker still loading grammars (tests shorten it). Default 15s. */
+  loadSettleMs?: number;
   /** Optional verbose logger (the orchestrator's `[worker] …` logger). */
   log?: (msg: string) => void;
+  /**
+   * How many files this run will parse, when the caller knows. The pool then
+   * starts and grows to what that much parsing is worth (workersWorthStarting),
+   * by a typical file's cost at first and by the run's own once it has measured
+   * some; left out, it grows to `size` as work queues.
+   */
+  expectedParses?: number;
   /**
    * Pre-read grammar WASM bytes keyed by language, forwarded to every worker's
    * `load-grammars` message so a spawn/respawn loads grammars from memory
@@ -190,16 +219,25 @@ export class ParseWorkerPool {
   // Spawned but not yet 'grammars-loaded'. Growth counts these so a single first
   // parse doesn't spawn the whole pool before the eager worker reports ready.
   private pending = new Set<ParsePoolWorker>();
+  // Each worker's grammar load, settled when it reports 'grammars-loaded' or
+  // goes away — what destroy() waits on before terminating it (see
+  // GRAMMAR_LOAD_SETTLE_MS).
+  private loads = new Map<ParsePoolWorker, { settled: Promise<void>; settle: () => void }>();
   private parseCounts = new Map<ParsePoolWorker, number>();
   private nextId = 1;
   private totalCrashes = 0;
   private destroyed = false;
+  private parsesDone = 0;
+  private parsesMeasured = 0;
+  private parseMsMeasured = 0;
 
   private readonly languages: Language[];
   private readonly maxSize: number;
+  private readonly expectedParses?: number;
   private readonly recycleInterval: number;
   private readonly parseTimeoutMs: number;
   private readonly createWorker: () => ParsePoolWorker;
+  private readonly loadSettleMs: number;
   private readonly log: (msg: string) => void;
   private readonly grammarBuffers?: Record<string, Uint8Array>;
 
@@ -207,8 +245,10 @@ export class ParseWorkerPool {
     this.languages = opts.languages;
     this.grammarBuffers = opts.grammarBuffers;
     this.maxSize = Math.max(1, Math.min(opts.size, MAX_PARSE_POOL_SIZE));
+    this.expectedParses = opts.expectedParses;
     this.recycleInterval = opts.recycleInterval ?? DEFAULT_RECYCLE_INTERVAL;
     this.parseTimeoutMs = opts.parseTimeoutMs ?? DEFAULT_PARSE_TIMEOUT_MS;
+    this.loadSettleMs = opts.loadSettleMs ?? GRAMMAR_LOAD_SETTLE_MS;
     this.log = opts.log ?? (() => {});
     if (opts.createWorker) {
       this.createWorker = opts.createWorker;
@@ -228,18 +268,27 @@ export class ParseWorkerPool {
   }
 
   /**
-   * Spawn the whole pool up front. The default demand-driven growth avoids
-   * paying worker boot for small jobs, but a bulk index KNOWS every core will
-   * be needed — on a fast repo the one-by-one ramp-up otherwise consumes most
-   * of the parse phase (each worker boot is a fresh Node isolate + grammar
-   * load, ~hundreds of ms, and growth only triggers as queue pressure builds).
+   * Spawn the pool up front, as far as the run is worth it. The default
+   * demand-driven growth avoids paying worker boot for small jobs, but a bulk
+   * index knows how much work is coming — on a fast repo the one-by-one ramp-up
+   * otherwise consumes most of the parse phase (each worker boot is a fresh Node
+   * isolate + grammar load, ~hundreds of ms, and growth only triggers as queue
+   * pressure builds).
    */
   prewarm(): void {
-    while (this.workers.size < this.maxSize) {
+    while (this.workers.size < this.wantedSize()) {
       const before = this.workers.size;
       this.spawnOne();
       if (this.workers.size === before) break; // spawn failed / breaker tripped
     }
+  }
+
+  /** The workers the parsing still to come is worth. */
+  private wantedSize(): number {
+    if (this.expectedParses === undefined) return this.maxSize;
+    const left = Math.max(0, this.expectedParses - this.parsesDone);
+    const each = this.parsesMeasured >= PARSES_TO_MEASURE ? this.parseMsMeasured / this.parsesMeasured : TYPICAL_PARSE_MS;
+    return workersWorthStarting(left * each, this.maxSize);
   }
 
   /** Pool size cap (for logging). */
@@ -278,9 +327,12 @@ export class ParseWorkerPool {
     this.workers.add(w);
     this.pending.add(w);
     this.parseCounts.set(w, 0);
+    let settle!: () => void;
+    const settled = new Promise<void>((resolve) => { settle = resolve; });
+    this.loads.set(w, { settled, settle });
     w.on('message', (m) => this.onMessage(w, (m ?? {}) as ParseWorkerMessage));
-    w.on('error', (e) => this.onWorkerGone(w, `Worker error: ${e?.message ?? 'unknown'}`));
-    w.on('exit', (code) => { if (code !== 0) this.onWorkerGone(w, `Worker exited with code ${code}`); });
+    w.on('error', (e) => { this.loadSettled(w); this.onWorkerGone(w, `Worker error: ${e?.message ?? 'unknown'}`); });
+    w.on('exit', (code) => { this.loadSettled(w); if (code !== 0) this.onWorkerGone(w, `Worker exited with code ${code}`); });
     // Load grammars; the worker replies 'grammars-loaded' and only then is idle.
     // Pre-read WASM bytes (when the orchestrator provided them) make this a
     // memory load instead of a per-spawn disk read.
@@ -289,6 +341,7 @@ export class ParseWorkerPool {
 
   private onMessage(w: ParsePoolWorker, m: ParseWorkerMessage): void {
     if (m.type === 'grammars-loaded') {
+      this.loadSettled(w);
       if (!this.workers.has(w)) return; // recycled/destroyed before ready
       this.pending.delete(w);
       this.idle.push(w);
@@ -299,6 +352,11 @@ export class ParseWorkerPool {
       const job = this.inflight.get(w);
       if (!job || (m.id !== undefined && m.id !== job.id)) return; // stale (post-recycle)
       this.inflight.delete(w);
+      this.parsesDone++;
+      if (typeof m.parseMs === 'number' && this.parseCounts.get(w) !== 1) {
+        this.parsesMeasured++;
+        this.parseMsMeasured += m.parseMs;
+      }
       if (job.timerExpired) {
         // The base timer fired before this result was processed. That almost
         // always means the MAIN THREAD was stalled (sync SQLite store on slow
@@ -349,6 +407,32 @@ export class ParseWorkerPool {
     // Fire-and-forget: worker.terminate() can hang if WASM is wedged.
     try { void w.terminate(); } catch { /* already gone */ }
     if (this.healthy && !this.destroyed) this.spawnOne();
+  }
+
+  /** The worker's grammar load is over: it reported ready, errored or exited. */
+  private loadSettled(w: ParsePoolWorker): void {
+    const load = this.loads.get(w);
+    if (!load) return;
+    this.loads.delete(w);
+    load.settle();
+  }
+
+  /**
+   * Terminate a worker, but not while it is still loading grammars: wait for
+   * the load to finish (or the worker to go away), up to `loadSettleMs`
+   * (GRAMMAR_LOAD_SETTLE_MS — see that constant for the crash this avoids).
+   */
+  private async terminateSettled(w: ParsePoolWorker): Promise<void> {
+    const load = this.loads.get(w);
+    if (load) {
+      let cap: NodeJS.Timeout | undefined;
+      await Promise.race([
+        load.settled,
+        new Promise<void>((resolve) => { cap = setTimeout(resolve, this.loadSettleMs); cap.unref?.(); }),
+      ]);
+      clearTimeout(cap);
+    }
+    try { await w.terminate(); } catch { /* already gone */ }
   }
 
   private removeWorker(w: ParsePoolWorker): void {
@@ -416,7 +500,7 @@ export class ParseWorkerPool {
     // at once.
     while (
       this.queue.length > this.idle.length + this.pending.size &&
-      this.workers.size < this.maxSize &&
+      this.workers.size < this.wantedSize() &&
       this.pending.size < MAX_CONCURRENT_SPAWN &&
       !this.destroyed &&
       this.healthy
@@ -471,6 +555,6 @@ export class ParseWorkerPool {
     }
     this.inflight.clear();
     this.queue = [];
-    await Promise.all(ws.map((w) => Promise.resolve(w.terminate()).catch(() => { /* already gone */ })));
+    await Promise.all(ws.map((w) => this.terminateSettled(w)));
   }
 }

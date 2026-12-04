@@ -23,15 +23,21 @@ extern "C" {
 extern "C" {
     fn tree_sitter_lua() -> *const ();
 }
-// Vendored scala grammar (build.rs-compiled C — the wasm is master@0aca5d0a6f,
-// 30 states past the v0.26.0 crate; see grammars/scala and the scala checklist).
+// Vendored scala grammar (build.rs-compiled C — the wasm and these sources are
+// the v0.26.2 release; see grammars/scala and the scala checklist).
 extern "C" {
     fn tree_sitter_scala() -> *const ();
 }
-// Vendored dart grammar (build.rs-compiled C — UserNobody14 d4d8f3e; the
+// Vendored dart grammar (build.rs-compiled C — UserNobody14 0038280; the
 // crates.io crate is a different-lineage fork; see grammars/dart).
 extern "C" {
     fn tree_sitter_dart() -> *const ();
+}
+// Vendored swift grammar (build.rs-compiled C — crate 0.7.4's src/ with the
+// scanner patch the wasm needs; see grammars/swift and
+// docs/grammars/tree-sitter-swift.md).
+extern "C" {
+    fn tree_sitter_swift() -> *const ();
 }
 
 /// Languages this kernel binary can extract (reported by contractInfo;
@@ -65,10 +71,14 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // R7b: v0.24.2, the full HTML-interleaving variant — LANGUAGE_PHP,
         // NEVER LANGUAGE_PHP_ONLY (which errors on leading HTML).
         "php" => Some(tree_sitter_php::LANGUAGE_PHP.into()),
-        // R7b: crate 0.7.3 — the vendored wasm is built from this crate's own
-        // tarball src/ (table identity by construction; see grammars.ts).
-        "swift" => Some(tree_sitter_swift::LANGUAGE.into()),
-        // R7b: fwcd 0.3.8, vendored C compiled in build.rs (crate unusable).
+        // R7b: crate 0.7.4's src/ (#3212), the sources the vendored wasm is
+        // built from (table identity by construction; see grammars.ts),
+        // compiled in build.rs with the same scanner patch.
+        "swift" => {
+            Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_swift) }.into())
+        }
+        // R7b: fwcd main@d6af96d (#3410), vendored C compiled in build.rs
+        // (no crate carries it).
         "kotlin" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_kotlin) }.into())
         }
@@ -83,13 +93,13 @@ pub fn grammar_for(language: &str) -> Option<Language> {
         // R7b batch 4: crate =1.2.0, sha-identical to the v1.2.0 tag the
         // vendored wasm was built from (lua-luau checklist §Grammar prep).
         "luau" => Some(tree_sitter_luau::LANGUAGE.into()),
-        // R7b batch 4: master@0aca5d0a6f vendored C compiled in build.rs (the
-        // revision is not a release — crate 0.26.0 is 30 states behind).
+        // R7b batch 4: vendored C compiled in build.rs, now the v0.26.2
+        // release (#1823), kept byte-identical with the vendored wasm.
         "scala" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_scala) }.into())
         }
-        // R7b batch 4: UserNobody14 d4d8f3e vendored C compiled in build.rs
-        // (same commit as the byte-copied tree-sitter-wasms 0.1.13 artifact).
+        // UserNobody14 0038280 vendored C compiled in build.rs, the sources
+        // the vendored wasm is built from (#3270).
         "dart" => {
             Some(unsafe { tree_sitter_language::LanguageFn::from_raw(tree_sitter_dart) }.into())
         }

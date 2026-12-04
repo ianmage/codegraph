@@ -1,5 +1,5 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
-import { getNodeText } from '../tree-sitter-helpers';
+import { getNodeText, namedChildrenOf } from '../tree-sitter-helpers';
 import type { LanguageExtractor } from '../tree-sitter-types';
 
 function getValVarName(node: SyntaxNode, source: string): string | null {
@@ -38,8 +38,7 @@ function emitScalaTypeRefs(typeNode: SyntaxNode, fromId: string, ctx: { addUnres
     }
     return;
   }
-  for (let i = 0; i < typeNode.namedChildCount; i++) {
-    const child = typeNode.namedChild(i);
+  for (const child of typeNode.namedChildren) {
     if (child) emitScalaTypeRefs(child, fromId, ctx, source);
   }
 }
@@ -67,8 +66,7 @@ function extractScalaReturnType(node: SyntaxNode, source: string): string | unde
 }
 
 function extractVisibility(node: SyntaxNode): 'public' | 'private' | 'protected' {
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
+  for (const child of namedChildrenOf(node)) {
     if (!child) continue;
     if (child.type === 'modifiers' || child.type === 'access_modifier') {
       const text = child.text;
@@ -104,6 +102,11 @@ export const scalaExtractor: LanguageExtractor = {
 
   classifyClassNode: (node: SyntaxNode) => {
     if (node.type === 'trait_definition') return 'trait';
+    // A Scala `object` is a singleton (the companion-object idiom), not a
+    // type: `extends X` can never target it. Classifying it as `module`
+    // keeps it distinguishable from the same-named trait/class so the
+    // resolver can prefer the type node for extends/implements refs.
+    if (node.type === 'object_definition') return 'module';
     return 'class';
   },
 
@@ -121,8 +124,7 @@ export const scalaExtractor: LanguageExtractor = {
   isAsync: () => false,
 
   isStatic: (node: SyntaxNode) => {
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (child?.type === 'modifiers' && child.text.includes('static')) return true;
     }
     return false;
@@ -140,9 +142,8 @@ export const scalaExtractor: LanguageExtractor = {
       // idiom for `static final` — `object Config { val Timeout = 30 }`), so
       // emit them as `constant`/`variable` like a top-level val, which lets
       // value-reference edges target them. A `class`/`trait`/`enum`/`given` val
-      // is a per-instance immutable field. Both an `object` and a `class`
-      // extract as `class` kind, so the AST node type of the enclosing
-      // definition — not the parent node's kind — is what distinguishes them.
+      // is a per-instance immutable field. Use the AST node type of the enclosing
+      // definition to distinguish them, including given/enum scopes.
       let enclosingDef: string | null = null;
       for (let p = node.parent; p; p = p.parent) {
         if (
@@ -166,13 +167,22 @@ export const scalaExtractor: LanguageExtractor = {
 
       const created = ctx.createNode(kind, name, node, { signature: sig, visibility: extractVisibility(node) });
       if (created && typeNode) emitScalaTypeRefs(typeNode, created.id, ctx, ctx.source);
+      // Walk the initializer ATTRIBUTED to the declared symbol (#693, the Go
+      // fix): the hook consumes this subtree and the dispatcher only scans it
+      // for function-as-value candidates, so `val cb = () => target()` — and
+      // even a plain `val x = compute()` — emitted no call edge at all.
+      const valueNode = node.childForFieldName('value');
+      if (created && valueNode) {
+        ctx.pushScope(created.id);
+        ctx.visitFunctionBody(valueNode, created.id);
+        ctx.popScope();
+      }
       return true;
     }
 
     // enum_case_definitions wraps simple_enum_case / full_enum_case children
     if (t === 'enum_case_definitions') {
-      for (let i = 0; i < node.namedChildCount; i++) {
-        const child = node.namedChild(i);
+      for (const child of node.namedChildren) {
         if (!child) continue;
         if (child.type === 'simple_enum_case' || child.type === 'full_enum_case') {
           const nameNode = child.childForFieldName('name');
@@ -186,8 +196,7 @@ export const scalaExtractor: LanguageExtractor = {
     if (t === 'extension_definition') {
       const body = node.childForFieldName('body');
       if (body) {
-        for (let i = 0; i < body.namedChildCount; i++) {
-          const child = body.namedChild(i);
+        for (const child of body.namedChildren) {
           if (child) ctx.visitNode(child);
         }
       }
@@ -201,8 +210,7 @@ export const scalaExtractor: LanguageExtractor = {
     const importText = getNodeText(node, source).trim();
     const pathNode = node.childForFieldName('path');
     if (pathNode) return { moduleName: getNodeText(pathNode, source), signature: importText };
-    for (let i = 0; i < node.namedChildCount; i++) {
-      const child = node.namedChild(i);
+    for (const child of namedChildrenOf(node)) {
       if (child?.type === 'identifier' || child?.type === 'stable_identifier') {
         return { moduleName: getNodeText(child, source), signature: importText };
       }

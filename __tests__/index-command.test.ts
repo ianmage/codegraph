@@ -14,12 +14,13 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execFileSync } from 'child_process';
+import { execFileSync, spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
-import { DatabaseConnection } from '../src/db';
+import { DatabaseConnection, getDatabasePath } from '../src/db';
+import { encodeLockInfo, getDaemonPidPath } from '../src/mcp/daemon-paths';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -47,6 +48,33 @@ function graphCounts(dir: string): { nodes: number; edges: number } {
   } finally {
     cg.close();
   }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A live process standing in for a daemon that does not answer its socket.
+ * Its command line reads like a CodeGraph MCP server's: one that is plainly
+ * some other program would make the lock stale, and `index` would clear it
+ * (#2770).
+ */
+function startDetachedProcess(): number {
+  const source = [
+    "const { spawn } = require('child_process');",
+    "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)', 'codegraph.js', 'serve', '--mcp'], { detached: true, stdio: 'ignore' });",
+    'child.unref();',
+    'console.log(child.pid);',
+  ].join(' ');
+  const pid = Number(execFileSync(process.execPath, ['-e', source], { encoding: 'utf8' }).trim());
+  if (!Number.isInteger(pid) || pid <= 0) throw new Error('could not start daemon fixture');
+  return pid;
 }
 
 describe('codegraph index — full re-index keeps the graph populated (#874)', () => {
@@ -111,6 +139,63 @@ describe('codegraph index — full re-index keeps the graph populated (#874)', (
 
     expect(afterIndex.nodes).toBe(afterInit.nodes);
     expect(afterIndex.edges).toBe(afterInit.edges);
+  });
+
+  it('refuses a rebuild without interrupting a running initial index', async () => {
+    const builder = CodeGraph.initSync(tempDir);
+    const dbPath = getDatabasePath(tempDir);
+    let attempted = false;
+    try {
+      const built = await builder.indexAll({
+        onProgress: ({ phase }) => {
+          if (phase !== 'parsing' || attempted) return;
+          attempted = true;
+          // The first build already holds the write lock. Pause it here while
+          // the CLI tries to rebuild, without relying on the size of the project.
+          const before = fs.readFileSync(dbPath);
+          const { status, stdout, stderr, error } = spawnSync(process.execPath, [BIN, 'index'], {
+            cwd: tempDir,
+            encoding: 'utf8',
+            timeout: 15_000,
+            env: { ...process.env, CODEGRAPH_NO_DAEMON: '1' },
+          });
+          expect(error).toBeUndefined();
+          expect(status).toBe(1);
+          expect(stdout + stderr).toContain('Could not acquire file lock - another process may be indexing');
+          expect(fs.readFileSync(dbPath).equals(before), 'the running build’s database was changed').toBe(true);
+        },
+      });
+      expect(attempted).toBe(true);
+      expect(built).toMatchObject({ success: true, filesIndexed: 2 });
+    } finally {
+      builder.close();
+    }
+    const after = graphCounts(tempDir);
+    expect(after.nodes).toBeGreaterThan(0);
+    expect(after.edges).toBeGreaterThan(0);
+  });
+
+  it('refuses to recreate while a live daemon cannot be verified (#1325)', () => {
+    runCodegraph(['init'], tempDir);
+    const daemonPid = startDetachedProcess();
+    const lockPath = getDaemonPidPath(fs.realpathSync(tempDir));
+    fs.writeFileSync(
+      lockPath,
+      encodeLockInfo({
+        pid: daemonPid,
+        version: 'test',
+        socketPath: path.join(tempDir, '.codegraph', 'missing.sock'),
+        startedAt: Date.now(),
+      }),
+    );
+
+    try {
+      expect(() => runCodegraph(['index', '--quiet'], tempDir)).toThrow(/did not answer as its daemon, so it was left running/);
+      expect(isAlive(daemonPid)).toBe(true);
+      expect(fs.existsSync(lockPath)).toBe(true);
+    } finally {
+      if (isAlive(daemonPid)) process.kill(daemonPid, 'SIGKILL');
+    }
   });
 });
 

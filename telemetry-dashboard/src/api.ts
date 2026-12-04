@@ -3,10 +3,18 @@
  * scoped by the same `?from=&to=` range the picker drives.
  *
  * Rules this file keeps:
- * - **Rollups first.** Every panel is answered from `daily_*` / `machine_days`,
- *   which are kept forever. Only the activation funnel touches raw `events`,
- *   because "did this machine ever run an index" is not a daily aggregate — and
- *   that is also the only endpoint with a horizon (the retention window).
+ * - **Counts only.** Every panel is answered from a table the cron has already
+ *   counted into (`daily_*`, `window_machines`, `cohort_*`), a few hundred rows
+ *   for the longest range. No panel reads raw `events`, and none counts
+ *   `machine_days` or `machine_first_seen` over a range any more: D1 runs one
+ *   query at a time per database and refuses every query of a database that has
+ *   scanned too much in ten seconds, so once `machine_days` had grown the distinct
+ *   count of a 90-day range failed, and every panel queued behind it with it.
+ *   (/api/meta reads first and last days, one indexed lookup each, and one day
+ *   of `machine_days`.)
+ * - **Today is in range; uncounted days are not zeros.** Rolled-up numbers stop
+ *   at the nightly rollup's last day and come back null after it, so a chart
+ *   ending today draws a gap where the count has not happened yet, not a cliff.
  * - **Parameterized, always.** No value from the query string is ever
  *   concatenated into SQL. Dimensions and metrics are looked up in the tables
  *   below and rejected with a 400 if they are not there, so even the column
@@ -39,6 +47,10 @@ const MAX_ACTIVATION_WINDOW = 30;
 /** Bars past this fold into "Other" — see the note on `Other` in breakdown(). */
 const DEFAULT_BREAKDOWN_LIMIT = 12;
 const MAX_BREAKDOWN_LIMIT = 50;
+
+/** What D1 says when a query should simply be made again (its "retry the operation" errors). */
+const RETRYABLE = /overloaded|was reset|to be reset|reset because|Network connection lost|Replica disconnected|transient issue/i;
+const RETRY_AFTER_MS = 1_500;
 
 /** Panels read at most every few minutes; the underlying data moves once a night. */
 const CACHE_CONTROL = 'private, max-age=300';
@@ -88,9 +100,7 @@ export interface Range {
 
 /**
  * The range every endpoint shares. Absent params default to the last 30 days
- * ending today so a bare `curl /api/summary` still answers something sensible;
- * the dashboard itself always sends both, anchored on /api/meta's latest day so
- * no chart ends on a day the nightly rollup has not written yet.
+ * ending today, which is also what the dashboard's presets send.
  */
 function parseRange(url: URL): Range | ApiResult {
   const rawTo = url.searchParams.get('to');
@@ -212,70 +222,273 @@ interface MetaRow {
   earliest_active_day: string | null;
   earliest_raw_day: string | null;
   latest_raw_day: string | null;
+  latest_usage_day: string | null;
+  machines_yesterday: number | null;
 }
 
 /**
- * What the picker anchors on. The dashboard asks for this first and ends every
- * default range on `latest_day`, because the nightly cron has not rolled up
- * today yet — anchoring on the wall clock would put a phantom zero on the right
- * edge of every line chart.
+ * How fresh the data is, and whether either writer has stopped.
+ *
+ * The page's ranges end on today; this is what tells it how much of that range
+ * each kind of number actually covers. Machine counts (`machine_days`,
+ * `machine_first_seen`) are written by the ingest worker as events arrive, so they
+ * run through today. Everything rolled up by the nightly cron runs through
+ * `latest_rollup_day` — normally yesterday.
+ *
+ * Every lookup here is a single min() or max() per subquery, on purpose: SQLite only
+ * answers those from an index when the aggregate stands alone, and
+ * `SELECT min(day), max(day) FROM events` is a full scan of the biggest table.
+ *
+ * The two flags exist because both writers have failed silently before: from
+ * 2026-08-11 almost no event was stored and no rollup ran, nothing errored where
+ * anyone would see it, and the dashboard kept presenting Aug 9 as "the latest day"
+ * for seven weeks. Each flag is a fact the page states, not a tuned threshold.
  */
 async function meta(env: Env): Promise<ApiResult> {
+  const now = Date.now();
+  const today = utcDay(now);
+  const yesterday = utcDay(now - DAY_MS);
   const row = await env.DB.prepare(
     `SELECT (SELECT max(day) FROM daily_event_counts) AS latest_rollup_day,
             (SELECT min(day) FROM daily_event_counts) AS earliest_rollup_day,
             (SELECT max(day) FROM machine_days)       AS latest_active_day,
             (SELECT min(day) FROM machine_days)       AS earliest_active_day,
             (SELECT min(day) FROM events)             AS earliest_raw_day,
-            (SELECT max(day) FROM events)             AS latest_raw_day`,
-  ).first<MetaRow>();
+            (SELECT max(day) FROM events)             AS latest_raw_day,
+            (SELECT max(day) FROM usage_daily)        AS latest_usage_day,
+            (SELECT count(*) FROM machine_days WHERE day = ?) AS machines_yesterday`,
+  )
+    .bind(yesterday)
+    .first<MetaRow>();
 
-  const latest = row?.latest_rollup_day ?? row?.latest_active_day ?? null;
-  const earliest = row?.earliest_rollup_day ?? row?.earliest_active_day ?? null;
+  // How the cron's last run ended, which is what to read first when the numbers are
+  // behind. A query of its own: a dashboard deployed ahead of the worker's migration
+  // has no such table yet, and must still say everything else.
+  let rollupError: { at: string; message: string } | null = null;
+  let rollupLastOk: string | null = null;
+  // What the cron's last run left for the next one: after an outage it fills the
+  // weeks behind the newest days over several runs, and until it has, a chart shows
+  // a day not counted yet as a day with nothing on it.
+  let catchingUp: { days: number; windows: number; cohorts: boolean } | null = null;
+  try {
+    const { results } = await env.DB.prepare(
+      `SELECT key, value FROM rollup_state WHERE key IN ('last_error', 'last_ok', 'last_run')`,
+    ).all<{ key: string; value: string }>();
+    for (const state of results) {
+      if (state.key === 'last_ok') rollupLastOk = state.value;
+      else if (state.key === 'last_run') {
+        const run = JSON.parse(state.value) as Record<string, unknown>;
+        const count = (key: string): number => (typeof run[key] === 'number' ? (run[key] as number) : 0);
+        const left = {
+          days: count('days_left'),
+          windows: count('windows_left'),
+          cohorts: run.cohorts_complete === false,
+        };
+        if (left.days > 0 || left.windows > 0 || left.cohorts) catchingUp = left;
+      } else if (state.value !== '') {
+        const parsed = JSON.parse(state.value) as { at?: unknown; message?: unknown };
+        if (typeof parsed.at === 'string' && typeof parsed.message === 'string') {
+          rollupError = { at: parsed.at, message: parsed.message };
+        }
+      }
+    }
+  } catch (err) {
+    console.error(JSON.stringify({ msg: 'rollup state unreadable', err: String(err) }));
+  }
+
+  const latestRollup = row?.latest_rollup_day ?? null;
+  const latestRaw = row?.latest_raw_day ?? null;
+  const latestUsage = row?.latest_usage_day ?? null;
+  const latestActive = row?.latest_active_day ?? null;
+  // Ingest stores lifecycle events in `events` and usage counters in `usage_daily`, so
+  // either one arriving means it is working — a day of usage and no installs or index
+  // runs is quiet, not stalled.
+  const latestIngest =
+    latestUsage !== null && (latestRaw === null || latestUsage > latestRaw) ? latestUsage : latestRaw;
+
+  // Stalled: nothing stored since before yesterday. (Client clocks may run a few
+  // minutes ahead, so the latest day can be tomorrow — that is fresh, not stale.) Usage
+  // counters get a day more, because a client uploads a day's counters only once that
+  // day is over: just after midnight UTC the newest one can be the day before yesterday.
+  const ingestStalled =
+    latestIngest !== null &&
+    (latestRaw === null || latestRaw < yesterday) &&
+    (latestUsage === null || latestUsage < addDays(today, -2));
+  // The first run after midnight UTC rolls up yesterday, so the day before that must
+  // always be in by now. Only "behind" if there was activity after the last rolled-up day — a day
+  // nobody used codegraph would be a silent rollup, not a missed one.
+  const rollupBehind =
+    latestActive !== null &&
+    (latestRollup === null || (latestRollup < addDays(today, -2) && latestActive > latestRollup));
+
   return {
     body: {
-      latest_day: latest,
-      earliest_day: earliest,
-      latest_rollup_day: row?.latest_rollup_day ?? null,
-      latest_active_day: row?.latest_active_day ?? null,
-      /** Below this day the activation funnel is blind — raw events are purged. */
+      today,
+      /** The last day the nightly rollup covers. Kept under its old name for callers. */
+      latest_day: latestRollup ?? latestActive,
+      earliest_day: row?.earliest_rollup_day ?? row?.earliest_active_day ?? null,
+      latest_rollup_day: latestRollup,
+      latest_active_day: latestActive,
       earliest_raw_day: row?.earliest_raw_day ?? null,
-      latest_raw_day: row?.latest_raw_day ?? null,
+      /** The last day of a stored lifecycle event (install, index, uninstall). */
+      latest_raw_day: latestRaw,
+      /** The last day of a stored usage counter. */
+      latest_usage_day: latestUsage,
+      /** The later of the two: the last day ingest stored anything, which the stall banner names. */
+      latest_ingest_day: latestIngest,
+      machines_yesterday: row?.machines_yesterday ?? 0,
+      rollup_behind: rollupBehind,
+      /**
+       * What the cron's last run left for the next: days not rolled up yet, days whose
+       * windows are not counted yet, and whether older cohorts are still to fill in.
+       * Null when it left nothing.
+       */
+      rollup_catching_up: catchingUp,
+      /** What the cron's last run failed with, and when; null after a clean run. */
+      rollup_error: rollupError,
+      /** When a run of the cron last ended with nothing failed. */
+      rollup_last_ok: rollupLastOk,
+      ingest_stalled: ingestStalled,
       max_range_days: MAX_RANGE_DAYS,
       retention_days: RETENTION_DAYS,
-      generated_at: new Date().toISOString(),
+      generated_at: new Date(now).toISOString(),
     },
-    cacheControl: CACHE_CONTROL,
+    // Short: this is the staleness check, and it is one indexed lookup per field.
+    cacheControl: 'private, max-age=60',
   };
+}
+
+/**
+ * The last day the nightly rollup has written. Rolled-up series stop here and go
+ * null after it — "not counted yet", which a chart draws as a gap, rather than a zero
+ * it would draw as a cliff. `daily_event_counts` is keyed (day, event), so this is
+ * one step down its primary key.
+ */
+const COVERAGE_SQL = 'SELECT max(day) AS day FROM daily_event_counts';
+/** The newest cohort the cron has counted: its activation and, with it, its size. */
+const COHORT_COVERAGE_SQL = 'SELECT max(first_day) AS day FROM cohort_activation';
+
+/** Like densify(), but days past `coveredThrough` are null: not counted yet, not zero. */
+function densifyCovered(labels: string[], byDay: Map<string, number>, coveredThrough: string | null): (number | null)[] {
+  return labels.map((day) => (coveredThrough === null || day > coveredThrough ? null : (byDay.get(day) ?? 0)));
 }
 
 // ---------------------------------------------------------------------------
 // /api/summary — the big numbers
 // ---------------------------------------------------------------------------
 
+/** The trailing windows the cron counts machines for (telemetry-worker/src/rollup.ts, WINDOW_DAYS). */
+const WINDOW_DAYS: readonly number[] = [7, 14, 30, 90];
 /**
- * One D1 batch, one round trip. Distinct-machine numbers come from
- * `machine_days` rather than by summing `daily_machines`: a machine active on
- * five days is one user, and summing the daily counts would call it five.
+ * How far behind the range's last day a counted window may end and still stand
+ * for it. The presets end today, and the newest window the cron counts ends four
+ * days back (telemetry-worker/src/rollup.ts, WINDOW_SETTLE_DAYS: a day's usage is
+ * uploaded the next time the tool runs, a Friday's on Monday, and a window counted
+ * sooner reads low), or five when today's first run has not happened yet.
+ */
+const WINDOW_LAG_DAYS = 5;
+/** New machines after the last counted cohort are read live, for this many days at most. */
+const LIVE_COHORT_DAYS = 3;
+/**
+ * How long after the records begin a machine that was already a user cannot be
+ * told from a new one: each is dated to its first proof of install on record, and
+ * someone who uses the tool once a month takes a month to show it. Cohorts of
+ * those days are mostly existing users, and their retention and first use read
+ * far better than a new user's.
+ */
+const NEW_USER_WARMUP_DAYS = 30;
+/** The first day whose cohort is of new users; '' when the records have no stated beginning. */
+function newUsersFrom(env: Env): string {
+  const raw = (env as { USER_RECORDS_FROM?: unknown }).USER_RECORDS_FROM;
+  return typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(raw) ? addDays(raw, NEW_USER_WARMUP_DAYS) : '';
+}
+/**
+ * A machine with an installed day counts as a user unless it was only ever seen in
+ * CI, or is a container seen on a single day. The same rule, in the same words, as
+ * COUNTS_AS_USER_SQL in telemetry-worker/src/rollup.ts, which the cohorts are
+ * counted with; a test holds the two equal.
+ */
+export const COUNTS_AS_USER_SQL = `(SELECT sum(u.prod) > 0 AND NOT (count(*) = 1 AND sum(u.container) = 1)
+                                      FROM machine_days u WHERE u.machine_id = f.machine_id)`;
+
+interface WindowRow {
+  day: string;
+  machines: number;
+  prod_machines: number;
+  returning_machines: number;
+  regular_machines: number;
+  user_machines: number;
+  returning_users: number;
+  regular_users: number;
+  container_machines: number;
+}
+
+/**
+ * One D1 batch, one round trip, a handful of rows.
+ *
+ * Machines over a range are not a sum of daily counts: a machine active on five
+ * days is one machine. They are counted by the cron for the trailing windows the
+ * presets ask for (`window_machines`), so a range of 7, 14, 30 or 90 days that
+ * ends on a counted day, or within five days after the newest one, reads that
+ * window, and says which day it ends on. A single day reads `daily_machines`. Any other range gets no machine
+ * numbers, and says so: counting them here is the 10-million-row scan this
+ * endpoint used to run.
+ *
+ * `users` is the number to read as people: machines outside CI on which CodeGraph
+ * has been installed for an AI agent (the installer ran, or an agent started the
+ * engine; telemetry-worker/migrations/0006). Most machine ids are seen on one day
+ * only, a fresh container or a cloud sandbox that indexed once, so
+ * `production_users`, every id outside CI, counts several times as many as there
+ * are users.
  */
 async function summary(env: Env, range: Range): Promise<ApiResult> {
   const { from, to } = range;
+  // New users are counted from where the records can tell them from existing ones.
+  const usersFrom = newUsersFrom(env);
+  const newFrom = usersFrom > from ? usersFrom : from;
+  const isWindow = WINDOW_DAYS.includes(range.days);
   const batch = await env.DB.batch([
     env.DB.prepare(
-      `SELECT count(DISTINCT machine_id) AS n FROM machine_days
-        WHERE day BETWEEN ? AND ? AND prod = 1`,
-    ).bind(from, to),
+      `SELECT day, machines, prod_machines, returning_machines, regular_machines,
+              user_machines, returning_users, regular_users, container_machines
+         FROM window_machines
+        WHERE window_days = ? AND day <= ? AND day >= ?
+        ORDER BY day DESC LIMIT 1`,
+    ).bind(isWindow ? range.days : -1, to, addDays(to, -WINDOW_LAG_DAYS)),
+    env.DB.prepare(`SELECT day, machines, prod_machines, user_machines FROM daily_machines WHERE day = ?`).bind(
+      range.days === 1 ? to : '',
+    ),
     env.DB.prepare(
-      `SELECT count(DISTINCT machine_id) AS n FROM machine_days WHERE day BETWEEN ? AND ?`,
-    ).bind(from, to),
-    env.DB.prepare(
-      `SELECT count(*) AS n FROM machine_first_seen WHERE first_day BETWEEN ? AND ?`,
-    ).bind(from, to),
+      `SELECT max(first_day) AS through, coalesce(sum(machines), 0) AS n
+         FROM cohort_activation WHERE first_day BETWEEN ? AND ?`,
+    ).bind(newFrom, to),
     env.DB.prepare(
       `SELECT event, sum(count) AS events, sum(machines) AS machines
          FROM daily_event_counts WHERE day BETWEEN ? AND ? GROUP BY event`,
     ).bind(from, to),
+    env.DB.prepare(`SELECT max(first_day) AS day FROM cohort_activation`),
   ]);
+
+  const window = firstOf<WindowRow>(batch[0]);
+  const single = firstOf<{ day: string; machines: number; prod_machines: number; user_machines: number | null }>(batch[1]);
+  const cohorts = firstOf<{ through: string | null; n: number }>(batch[2]);
+  const lastCohort = firstOf<{ day: string | null }>(batch[4])?.day ?? null;
+
+  // Machines that became users after the newest counted cohort (today, as a rule) are not
+  // in `cohort_activation` yet. A few days of them are read off the index; more
+  // than that means the cron is behind, and the count stops where the cohorts do.
+  let newMachines = cohorts?.n ?? 0;
+  let newThrough: string | null = cohorts?.through ?? null;
+  const liveFrom = lastCohort !== null && lastCohort >= newFrom ? addDays(lastCohort, 1) : newFrom;
+  if (liveFrom <= to && daysApart(liveFrom, to) < LIVE_COHORT_DAYS) {
+    const live = await env.DB.prepare(
+      `SELECT count(*) AS n FROM machine_first_seen f WHERE f.installed_day BETWEEN ? AND ? AND ${COUNTS_AS_USER_SQL}`,
+    )
+      .bind(liveFrom, to)
+      .first<{ n: number }>();
+    newMachines += live?.n ?? 0;
+    newThrough = to;
+  }
 
   const byEvent = new Map<string, number>();
   for (const row of rowsOf<{ event: string; events: number }>(batch[3])) {
@@ -283,12 +496,50 @@ async function summary(env: Env, range: Range): Promise<ApiResult> {
   }
   const eventCount = (name: string): number => byEvent.get(name) ?? 0;
 
+  const machines = window ?? single ?? null;
   return {
     body: {
       range,
-      production_users: firstOf<{ n: number }>(batch[0])?.n ?? 0,
-      active_machines: firstOf<{ n: number }>(batch[1])?.n ?? 0,
-      new_machines: firstOf<{ n: number }>(batch[2])?.n ?? 0,
+      /**
+       * The days the machine numbers cover, or null when the range is none of the
+       * counted windows and they are all null.
+       */
+      machines_window: window
+        ? { days: range.days, through: window.day }
+        : single
+          ? { days: 1, through: single.day }
+          : null,
+      /** The window lengths that are counted, for the page to name when the range is not one. */
+      counted_windows: WINDOW_DAYS,
+      /**
+       * Machines outside CI with CodeGraph installed for an AI agent, seen in the
+       * window. Null for a range that is not counted, and for a day rolled up before
+       * users were.
+       */
+      users: window?.user_machines ?? single?.user_machines ?? null,
+      /** Of `users`, those seen on two or more days of the window; null for a single day. */
+      returning_users: window?.returning_users ?? null,
+      /** …and on five or more. */
+      regular_users: window?.regular_users ?? null,
+      /** Machines that reported from inside a container or a cloud workspace (engine schema 3 on). */
+      container_machines: window?.container_machines ?? null,
+      /** Every machine id outside CI seen on any day of the window. Most are seen on one day only. */
+      production_users: machines?.prod_machines ?? null,
+      active_machines: machines?.machines ?? null,
+      /** Of `production_users`, those seen on two or more days of the window; null for a single day. */
+      returning_machines: window?.returning_machines ?? null,
+      /** …and on five or more. */
+      regular_machines: window?.regular_machines ?? null,
+      /** Machines that became users in the range; null when the whole range is before `new_users_from`. */
+      new_users: newFrom > to ? null : newMachines,
+      /**
+       * The first day new users are counted from, when that is after the start of the
+       * range: before it, machines already using the tool when the records began
+       * cannot be told from new ones. Null when the whole range is counted.
+       */
+      new_users_from: usersFrom > from ? usersFrom : null,
+      /** The last day counted in `new_users`; earlier than the range's end when the cron is behind. */
+      new_users_through: newThrough,
       installs: eventCount('install'),
       uninstalls: eventCount('uninstall'),
       index_runs: eventCount('index'),
@@ -314,12 +565,25 @@ interface SeriesSpec {
   labels: [string] | [string, string];
   sql: string;
   binds: (range: Range) => (string | number)[];
+  /**
+   * Written by the ingest worker as events arrive rather than by the nightly
+   * rollup, so it runs through today instead of stopping at the rollup's last day.
+   */
+  live?: boolean;
+  /** The last day this series has numbers for, when that is not the event rollup's. */
+  coverage?: string;
+  /** The first value can be NULL for a day that was rolled up before it was counted: a gap, not a zero. */
+  gaps?: boolean;
+  /** A series of new users: days before newUsersFrom() are not known, and are gaps. */
+  newUsers?: boolean;
 }
 
 /**
- * Every metric here reads a rollup table, so a line stays correct for days whose
- * raw events are long gone. Each query returns (day, a[, b]) and is densified
- * against the full day list, because a day with no rows means zero, not a gap.
+ * Every metric here reads a rollup table (or, if `live`, a table the ingest path
+ * keeps), so a line stays correct for days whose raw events are long gone. Each
+ * query returns (day, a[, b]) and is densified against the full day list, because
+ * a covered day with no rows means zero, not a gap. Days the rollup has not
+ * reached yet are the gap.
  */
 const SERIES: Record<string, SeriesSpec> = {
   installs_uninstalls: {
@@ -334,20 +598,26 @@ const SERIES: Record<string, SeriesSpec> = {
     binds: (r) => [r.from, r.to],
   },
   new_installs: {
-    title: 'New installs',
-    labels: ['New machines'],
-    sql: `SELECT first_day AS day, count(*) AS a, NULL AS b
-            FROM machine_first_seen
+    title: 'New users',
+    labels: ['New users'],
+    // Machines by the day they became users. Counted per cohort by the cron: a range
+    // of `machine_first_seen` is half a million rows a month. The newest cohort is
+    // yesterday's, so today is a gap.
+    sql: `SELECT first_day AS day, sum(machines) AS a, NULL AS b
+            FROM cohort_activation
            WHERE first_day BETWEEN ? AND ?
            GROUP BY first_day`,
     binds: (r) => [r.from, r.to],
+    coverage: COHORT_COVERAGE_SQL,
+    newUsers: true,
   },
   production_users: {
-    title: 'Daily production users',
-    labels: ['Production users'],
-    sql: `SELECT day, prod_machines AS a, NULL AS b
+    title: 'Daily users',
+    labels: ['Users', 'All machines outside CI'],
+    sql: `SELECT day, user_machines AS a, prod_machines AS b
             FROM daily_machines WHERE day BETWEEN ? AND ?`,
     binds: (r) => [r.from, r.to],
+    gaps: true,
   },
   indexing_activity: {
     title: 'Daily indexing activity',
@@ -379,31 +649,44 @@ async function timeseries(env: Env, url: URL, range: Range): Promise<ApiResult> 
     return fail(`unknown metric — one of: ${[...Object.keys(SERIES), 'duration_buckets'].join(', ')}`);
   }
 
-  const { results } = await env.DB.prepare(spec.sql)
-    .bind(...spec.binds(range))
-    .all<DayValueRow>();
+  const batch = await env.DB.batch([
+    env.DB.prepare(spec.sql).bind(...spec.binds(range)),
+    env.DB.prepare(spec.coverage ?? COVERAGE_SQL),
+  ]);
+  const results = rowsOf<DayValueRow>(batch[0]);
+  const coveredThrough = spec.live ? null : (firstOf<{ day: string | null }>(batch[1])?.day ?? null);
 
   const labels = dayList(range);
   const a = new Map<string, number>();
   const b = new Map<string, number>();
+  const notCounted = new Set<string>();
   for (const row of results) {
+    if (row.a === null && spec.gaps) notCounted.add(row.day);
     a.set(row.day, row.a ?? 0);
     b.set(row.day, row.b ?? 0);
   }
 
-  const datasets = [{ label: spec.labels[0], data: densify(labels, a) }];
-  if (spec.labels.length === 2) datasets.push({ label: spec.labels[1], data: densify(labels, b) });
+  const fill = (byDay: Map<string, number>): (number | null)[] =>
+    spec.live ? densify(labels, byDay) : densifyCovered(labels, byDay, coveredThrough);
+  const usersFrom = spec.newUsers ? newUsersFrom(env) : '';
+  const first = fill(a).map((value, i) => (notCounted.has(labels[i]!) || labels[i]! < usersFrom ? null : value));
+  const datasets = [{ label: spec.labels[0], data: first }];
+  if (spec.labels.length === 2) datasets.push({ label: spec.labels[1], data: fill(b) });
 
   return {
     body: {
       range,
       metric,
       title: spec.title,
+      /** Last day with real numbers; null for a live series, which runs through today. */
+      covered_through: spec.live ? null : coveredThrough,
+      /** The first day this series is counted from, when that is after the start of the range. */
+      counted_from: usersFrom > range.from ? usersFrom : null,
       labels,
       datasets,
       rows: labels.map((day, i) => ({
         day,
-        ...Object.fromEntries(datasets.map((d) => [d.label, d.data[i] ?? 0])),
+        ...Object.fromEntries(datasets.map((d) => [d.label, d.data[i] ?? null])),
       })),
     },
     cacheControl: CACHE_CONTROL,
@@ -412,14 +695,17 @@ async function timeseries(env: Env, url: URL, range: Range): Promise<ApiResult> 
 
 /** "Session run length over time": one series per duration bucket, bucket-ordered. */
 async function durationBucketSeries(env: Env, range: Range): Promise<ApiResult> {
-  const { results } = await env.DB.prepare(
-    `SELECT day, value, sum(count) AS n
-       FROM daily_dim_counts
-      WHERE dim = 'duration_bucket' AND event = 'index' AND day BETWEEN ? AND ?
-      GROUP BY day, value`,
-  )
-    .bind(range.from, range.to)
-    .all<{ day: string; value: string; n: number }>();
+  const batch = await env.DB.batch([
+    env.DB.prepare(
+      `SELECT day, value, sum(count) AS n
+         FROM daily_dim_counts
+        WHERE dim = 'duration_bucket' AND event = 'index' AND day BETWEEN ? AND ?
+        GROUP BY day, value`,
+    ).bind(range.from, range.to),
+    env.DB.prepare(COVERAGE_SQL),
+  ]);
+  const results = rowsOf<{ day: string; value: string; n: number }>(batch[0]);
+  const coveredThrough = firstOf<{ day: string | null }>(batch[1])?.day ?? null;
 
   const labels = dayList(range);
   const perBucket = new Map<string, Map<string, number>>();
@@ -437,7 +723,7 @@ async function durationBucketSeries(env: Env, range: Range): Promise<ApiResult> 
 
   const datasets = order.map((bucket) => ({
     label: bucket,
-    data: densify(labels, perBucket.get(bucket) ?? new Map()),
+    data: densifyCovered(labels, perBucket.get(bucket) ?? new Map(), coveredThrough),
   }));
 
   return {
@@ -445,11 +731,12 @@ async function durationBucketSeries(env: Env, range: Range): Promise<ApiResult> 
       range,
       metric: 'duration_buckets',
       title: 'Indexing run length over time',
+      covered_through: coveredThrough,
       labels,
       datasets,
       rows: labels.map((day, i) => ({
         day,
-        ...Object.fromEntries(datasets.map((d) => [d.label, d.data[i] ?? 0])),
+        ...Object.fromEntries(datasets.map((d) => [d.label, d.data[i] ?? null])),
       })),
     },
     cacheControl: CACHE_CONTROL,
@@ -600,11 +887,21 @@ interface ActivationRow {
  * reinstalls does not re-enter the funnel, which is what makes this a
  * conversion rate rather than an install-event ratio.
  *
- * The LEFT JOIN rides events_machine_day (machine_id, day) and `count(DISTINCT)`
- * absorbs the fan-out from a machine that indexed many times. This is the one
- * endpoint that reads raw `events`, so it is bounded by the retention window —
- * `raw_events_from` tells the caller where the data actually starts, and the UI
- * says so rather than drawing a cliff and calling it a drop in conversion.
+ * "Ran an index" is `machine_first_seen.first_index_day`, the earliest day each
+ * machine indexed. The ingest worker lowers it as each index event is stored — so a
+ * run that uploads days late still counts — and the rollup re-derives it from raw
+ * events. The cron then counts each cohort by the days between the two
+ * (`cohort_activation`, recounted nightly for two months, while a late upload can
+ * still change it), and this reads those counts: a few dozen rows a cohort. It has
+ * been a join against raw `events` (~55 s per week of cohorts) and then a scan of
+ * `machine_first_seen` over the range (half a million rows a month); each held D1's
+ * single query lane long enough to fail the panels waiting behind it. A first index
+ * day is never before the first day (the ingest path keeps first_day at the
+ * machine's earliest event), so "within the window" is a delay of at most `window`
+ * days.
+ *
+ * Cohorts after the newest counted one are left out of the totals and drawn as
+ * gaps, like every other counted number on the page.
  */
 async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> {
   const rawWindow = url.searchParams.get('window');
@@ -615,41 +912,42 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
 
   const batch = await env.DB.batch([
     env.DB.prepare(
-      `SELECT f.first_day AS day,
-              count(DISTINCT f.machine_id) AS installs,
-              count(DISTINCT CASE WHEN e.machine_id IS NOT NULL THEN f.machine_id END) AS activated
-         FROM machine_first_seen f
-         LEFT JOIN events e
-                ON e.machine_id = f.machine_id
-               AND e.event = 'index'
-               AND e.day >= f.first_day
-               AND e.day <= date(f.first_day, ?)
-        WHERE f.first_day BETWEEN ? AND ?
-        GROUP BY f.first_day`,
-      // A bound modifier string, built from an integer this function validated —
-      // date() takes the modifier as data, so nothing is concatenated into SQL.
-    ).bind(`+${window} days`, range.from, range.to),
-    env.DB.prepare(`SELECT min(day) AS raw_from, max(day) AS raw_to FROM events`),
+      `SELECT first_day AS day,
+              sum(machines) AS installs,
+              sum(CASE WHEN delay BETWEEN 0 AND ? THEN machines ELSE 0 END) AS activated
+         FROM cohort_activation
+        WHERE first_day BETWEEN ? AND ?
+        GROUP BY first_day`,
+    ).bind(window, range.from, range.to),
+    env.DB.prepare(COHORT_COVERAGE_SQL),
   ]);
 
   const rows = rowsOf<ActivationRow>(batch[0]);
   const byDay = new Map(rows.map((r) => [r.day, r]));
   const labels = dayList(range);
 
-  const installs = rows.reduce((n, r) => n + (r.installs ?? 0), 0);
-  const activated = rows.reduce((n, r) => n + (r.activated ?? 0), 0);
-
   // Cohorts younger than the window have not finished converting yet, so their
   // rate is a floor, not a result. Marked rather than dropped: hiding the last
   // week of a conversion chart is its own kind of lie.
-  const boundsRow = firstOf<{ raw_from: string | null; raw_to: string | null }>(batch[1]);
-  const latestRaw = boundsRow?.raw_to ?? utcDay(Date.now());
-  const incompleteFrom = addDays(latestRaw, -(window - 1));
+  const coveredThrough = firstOf<{ day: string | null }>(batch[1])?.day ?? null;
+  const incompleteFrom = addDays(coveredThrough ?? utcDay(Date.now()), -(window - 1));
+  // Nor is a cohort from before new users can be told from existing ones: a machine
+  // that had been using the tool for months "indexed within a day" of the records
+  // starting, and a funnel of such machines reads as near-perfect.
+  const usersFrom = newUsersFrom(env);
+  const counted = (day: string): boolean => coveredThrough !== null && day <= coveredThrough && day >= usersFrom;
 
+  let installs = 0;
+  let activated = 0;
   const detail = labels.map((day) => {
     const row = byDay.get(day);
     const dayInstalls = row?.installs ?? 0;
+    if (!counted(day)) {
+      return { day, installs: dayInstalls, activated: null, rate: null, complete: false };
+    }
     const dayActivated = row?.activated ?? 0;
+    installs += dayInstalls;
+    activated += dayActivated;
     return {
       day,
       installs: dayInstalls,
@@ -669,8 +967,10 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
       rate: installs > 0 ? activated / installs : null,
       /** Cohorts from this day on have not had the full window to convert. */
       incomplete_from: incompleteFrom,
-      /** Raw events start here; a range reaching further back under-counts. */
-      raw_events_from: boundsRow?.raw_from ?? null,
+      /** The last cohort day in the totals: later cohorts have no conversions counted yet. */
+      covered_through: coveredThrough,
+      /** The first cohort day in the totals, when that is after the start of the range. */
+      cohorts_from: usersFrom > range.from ? usersFrom : null,
       labels,
       datasets: [
         {
@@ -691,33 +991,42 @@ async function activation(env: Env, url: URL, range: Range): Promise<ApiResult> 
 /**
  * For machines first seen in the range, the share still active k days later.
  *
- * Read entirely off `machine_days` + `machine_first_seen`, neither of which the
- * retention purge touches, so this answers for any range in history.
+ * Read off `cohort_retention`, which the cron counts from `machine_days` +
+ * `machine_first_seen` (neither of which the retention purge touches), so this
+ * answers for any range in history. It used to join the two here, every machine of
+ * the range with every day it was active, on each page load.
  *
  * The denominator is per-k, not the whole cohort: a machine first seen
  * yesterday cannot have a day-7 data point, and dividing by it anyway would
  * bend every recent cohort's curve toward zero. So day k is measured only over
  * the machines that have actually had k days to come back — `eligible[k]`. The
- * numerator needs no matching filter, since a machine with fewer than k days
- * elapsed contributes zero to day k by construction.
+ * numerator takes the same cohorts and no others: a cohort recounted during the
+ * day already has machines on a day k that is today, and counting those over a
+ * denominator that leaves the cohort out reads as a rate above the real one.
  */
 async function retention(env: Env, range: Range): Promise<ApiResult> {
+  // Cohorts from before new users can be told from existing ones are left out: they
+  // are mostly machines that had been using the tool for months, and they come back.
+  const usersFrom = newUsersFrom(env);
+  const from = usersFrom > range.from ? usersFrom : range.from;
   const batch = await env.DB.batch([
     env.DB.prepare(
-      `SELECT CAST(julianday(d.day) - julianday(f.first_day) AS INTEGER) AS k,
-              count(DISTINCT d.machine_id) AS machines
-         FROM machine_first_seen f
-         JOIN machine_days d ON d.machine_id = f.machine_id
-        WHERE f.first_day BETWEEN ? AND ?
-          AND d.day >= f.first_day
-          AND d.day <= date(f.first_day, ?)
+      `SELECT k, sum(machines) AS machines
+         FROM cohort_retention
+        WHERE first_day BETWEEN ? AND ? AND k <= ?
+          AND date(first_day, '+' || k || ' days') <= (${COHORT_COVERAGE_SQL})
         GROUP BY k`,
-    ).bind(range.from, range.to, `+${RETENTION_DAYS} days`),
+    ).bind(from, range.to, RETENTION_DAYS),
+    // A cohort's size is its day 0.
     env.DB.prepare(
-      `SELECT first_day AS day, count(*) AS machines
-         FROM machine_first_seen WHERE first_day BETWEEN ? AND ? GROUP BY first_day`,
-    ).bind(range.from, range.to),
-    env.DB.prepare(`SELECT max(day) AS day FROM machine_days`),
+      `SELECT first_day AS day, machines
+         FROM cohort_retention WHERE first_day BETWEEN ? AND ? AND k = 0`,
+    ).bind(from, range.to),
+    // The newest day the cron counted cohorts for (a day with no new machine has a
+    // row in `cohort_activation` all the same). Every cohort young enough to still
+    // move was recounted in that run, so the counts are whole through this day and
+    // say nothing of the next.
+    env.DB.prepare(COHORT_COVERAGE_SQL),
   ]);
 
   const retained = new Map(
@@ -745,6 +1054,8 @@ async function retention(env: Env, range: Range): Promise<ApiResult> {
     body: {
       range,
       cohort: cohortSize,
+      /** The first cohort day counted, when that is after the start of the range. */
+      cohorts_from: usersFrom > range.from ? usersFrom : null,
       window_days: RETENTION_DAYS,
       labels: rows.map((r) => `Day ${r.day}`),
       datasets: [
@@ -803,25 +1114,33 @@ export async function handleApi(env: Env, url: URL): Promise<ApiResult> {
   const range = parseRange(url);
   if (isApiResult(range)) return range;
 
-  try {
-    switch (url.pathname) {
-      case '/api/summary':
-        return await summary(env, range);
-      case '/api/timeseries':
-        return await timeseries(env, url, range);
-      case '/api/breakdown':
-        return await breakdown(env, url, range);
-      case '/api/activation':
-        return await activation(env, url, range);
-      case '/api/retention':
-        return await retention(env, range);
-      default:
-        return fail('not found', 404);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      switch (url.pathname) {
+        case '/api/summary':
+          return await summary(env, range);
+        case '/api/timeseries':
+          return await timeseries(env, url, range);
+        case '/api/breakdown':
+          return await breakdown(env, url, range);
+        case '/api/activation':
+          return await activation(env, url, range);
+        case '/api/retention':
+          return await retention(env, range);
+        default:
+          return fail('not found', 404);
+      }
+    } catch (err) {
+      // D1 asking to be tried again (the cron or another panel had its one query
+      // lane): once more after a moment, which a read can always afford.
+      if (attempt === 0 && RETRYABLE.test(String(err))) {
+        await new Promise((resolve) => setTimeout(resolve, RETRY_AFTER_MS));
+        continue;
+      }
+      // The query failed, not the caller. Log the cause, tell the page something
+      // it can put in the panel, and let the other panels carry on.
+      console.error(JSON.stringify({ msg: 'api query failed', path: url.pathname, err: String(err) }));
+      return { body: { error: 'query failed' }, status: 503 };
     }
-  } catch (err) {
-    // The query failed, not the caller. Log the cause, tell the page something
-    // it can put in the panel, and let the other panels carry on.
-    console.error(JSON.stringify({ msg: 'api query failed', path: url.pathname, err: String(err) }));
-    return { body: { error: 'query failed' }, status: 503 };
   }
 }

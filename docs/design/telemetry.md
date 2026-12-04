@@ -41,8 +41,8 @@ Answer, in aggregate and anonymously:
 1. **The schema is the allowlist.** Client sends only the events below; the ingest Worker
    validates against the same allowlist and drops anything else. Adding a field = PR that
    edits this doc + `TELEMETRY.md` + the Worker allowlist together.
-2. **Telemetry may never cost the user anything**: zero added latency on the MCP tool-call
-   hot path (the repo's core invariant), zero new npm dependencies (global `fetch`, Node ≥18),
+2. **Telemetry may never cost the user anything**: no network requests or queue writes on the MCP tool-call
+   hot path (only a small local consent-file read), zero new npm dependencies (global `fetch`, Node ≥18),
    zero bytes on stdout (stdio is the MCP protocol channel), zero retries, zero error noise.
    Every failure mode is silence.
 3. **Off is off.** When disabled, no process opens a socket to the telemetry endpoint — not
@@ -53,7 +53,7 @@ Answer, in aggregate and anonymously:
 
 ## Events
 
-Common envelope on every batch (computed once per process):
+Common envelope on every batch (identity revalidated before each request):
 
 | field | example | notes |
 |---|---|---|
@@ -61,8 +61,9 @@ Common envelope on every batch (computed once per process):
 | `codegraph_version` | `0.9.12` | from package.json |
 | `os` / `arch` | `darwin` / `arm64` | `process.platform` / `process.arch` |
 | `node_major` | `22` | major only |
-| `ci` | `false` | `CI` env var present |
-| `schema_version` | `2` | bump when the schema changes (v2 dropped `index.sqlite_backend`) |
+| `ci` | `false` | `CI`, or a variable a CI system sets (`inCi` in `src/telemetry/index.ts`) |
+| `container` | `false` | inside a container or a cloud workspace (`inContainer`): the platform's own variables, Docker's and Podman's marker files, the runtime named in `/proc/1/cgroup`, or `/etc/hostname` mounted from the runtime's store. A fresh container mints a new machine id, so the dashboard has to be able to tell them from people's machines |
+| `schema_version` | `3` | bump when the schema changes (v2 dropped `index.sqlite_backend`; v3 added `container`) |
 
 Event types:
 
@@ -80,7 +81,7 @@ Event types:
   counters named `prompt-hook-gate-<outcome>`, outcome ∈ `high-keyword` /
   `high-token` / `medium-segment` / `nudge-projects` / `noop-shape` /
   `noop-no-index` / `noop-unverified` / `noop-explore-keyword` /
-  `noop-explore-token` / `noop-vocab-empty` — decision names only, never
+  `noop-explore-token` / `noop-vocab-empty` / `noop-rebuild` — decision names only, never
   prompt content. This is the gate's measured recall/precision funnel: a
   rising `noop-*` share against the `high`/`medium` tiers is the signal that
   the gate (keyword table or segment matching) is missing real questions.
@@ -89,6 +90,8 @@ Event types:
   `noop-explore-<trigger>` instead (#1143), and a MEDIUM-eligible prompt
   hitting a not-yet-backfilled segment vocabulary records `noop-vocab-empty`
   rather than polluting `noop-unverified` (#1142).
+  A prompt that arrives while `codegraph index` rebuilds the project records
+  `noop-rebuild`: the hook leaves a rebuilding index alone (#2913).
 - **`uninstall`** — one per `uninstall`/`uninit` run (churn signal). Props: `targets`.
 
 One legacy field is still *accepted* and belongs in the mirror even though nothing sends
@@ -115,8 +118,13 @@ Resolution order (first match wins):
 
 1. `DO_NOT_TRACK=1` (community standard — always honored) → off
 2. `CODEGRAPH_TELEMETRY=0|1` → forced off/on for that process
-3. Global config `~/.codegraph/telemetry.json` → stored user choice
-4. Default: **on**, gated by the first-run notice below
+3. A development build → off. The code runs from a source checkout: the folder above
+   `dist/` holds `.git`, or `tsconfig.json` and `src/`, none of which is in the npm
+   package or a release bundle. Work on CodeGraph is not use of it, and a build run in a
+   fresh home folder (a test sandbox, an agent's scratch directory) was a machine never
+   seen before each time.
+4. Global config `~/.codegraph/telemetry.json` → stored user choice
+5. Default: **on**, gated by the first-run notice below
 
 Surfaces:
 
@@ -131,7 +139,12 @@ Surfaces:
   `codegraph collects anonymous usage stats (no code or paths) — "codegraph telemetry off" or CODEGRAPH_TELEMETRY=0 disables. Details: TELEMETRY.md`
 - **CLI:** `codegraph telemetry status|on|off` (status prints the machine ID, current
   state, and what decided it). Deleting `~/.codegraph/telemetry.json` resets everything,
-  including the machine ID.
+  including the machine ID. Turning telemetry off stores a null `machine_id` and removes
+  both queued and claimed unsent data. Turning it back on mints a new ID; processes
+  discard memory from the previous identity even if they missed the off/on transition.
+  Requests already in flight cannot be recalled, but every later request chunk and
+  requeue checks current consent and identity again. Config writes use atomic replacement
+  so concurrent readers never see a half-written choice.
 
 `~/.codegraph/telemetry.json`:
 
@@ -154,7 +167,8 @@ other filenames.)
 New module `src/telemetry/` (single small module, no deps):
 
 - **Counters in memory** — recording a tool call/CLI command is an in-memory increment.
-  Nothing on the hot path touches disk or network. MCP tool handlers call
+  The small consent file is refreshed before recording so another process's opt-out is
+  observed. No queue writes or network requests run on this path. MCP tool handlers call
   `telemetry.count('mcp_tool', name, ok)` and move on.
 - **Buffer** — counters persist (debounced, async) to `~/.codegraph/telemetry-queue.jsonl`.
   Hard cap ~256 KB; on overflow drop oldest lines. Corrupt buffer → truncate, never throw.
@@ -189,18 +203,26 @@ with the npm package (excluded by the `files` allowlist):
   The Worker makes **no outbound requests** — nothing is forwarded to a third-party
   analytics vendor, so there is no vendor-side privacy setting to get wrong and no second
   copy of the data anywhere. The complete stored schema is
-  [`telemetry-worker/migrations/0001_init.sql`](../../telemetry-worker/migrations/0001_init.sql),
+  [`telemetry-worker/migrations/`](../../telemetry-worker/migrations/),
   checked in for the same reason the Worker's source is public.
 - The write is off the response path (`ctx.waitUntil`, one `batch()` = one transaction) and
   deliberately **fail-silent**: a D1 error is logged as counts only, never the payload, and
   the client still gets its `204`. Clients never retry, so losing a datapoint beats losing
   availability.
-- **Nightly cron (00:30 UTC, `src/rollup.ts`)** rolls each finished day into anonymous daily
-  counts (`daily_machines`, `daily_event_counts`, `daily_dim_counts`) and re-runs the two
-  days before it, since offline clients ship completed-day rollups late. Aggregation is
-  `INSERT … SELECT … ON CONFLICT DO UPDATE` inside D1 — no event row crosses the wire, and
-  re-running a day is a no-op rather than a double count. The same job **purges raw
-  `events` older than `RETENTION_DAYS`** (90; a var in `wrangler.jsonc`). Rollups and
+- **Hourly cron (`src/rollup.ts`)** rolls each finished day into anonymous daily counts
+  (`daily_machines`, `daily_event_counts`, `daily_dim_counts`) on its first run after
+  midnight UTC and comes back to each day for a week, and later whenever it has fallen short
+  of the machines now known for it, since a client ships a day's usage only after that day is
+  over, the next time it runs. It records the day each machine became a user (the installer
+  ran on it, or an agent started the engine on it: a machine id is new for every fresh
+  container, and one that only ever indexed is not a user), and it also counts the distinct machines of each trailing window and each
+  cohort's retention and activation, so the dashboard never scans `machine_days`. The other
+  runs of the day finish whatever an earlier one could not. Aggregation is `INSERT … SELECT
+  … ON CONFLICT DO UPDATE` inside D1, a few statements at a time with a pause after each —
+  no event row crosses the wire, and re-running a day is a no-op rather than a double count. Usage counters are stored one
+  row per machine × day × tool (`usage_daily`), each upload adding to its row, so storage
+  does not depend on how often a client uploads. The same job **purges raw `events` and
+  `usage_daily` rows older than `RETENTION_DAYS`** (90; a var in `wrangler.jsonc`). Rollups and
   `machine_days`/`machine_first_seen` are kept forever, so shortening the window costs
   ad-hoc drill-back, never a chart.
 - The Worker remains the seam: changing storage later is a Worker change, not a client
@@ -223,10 +245,14 @@ Full documentation is [`telemetry-dashboard/README.md`](../../telemetry-dashboar
   dimension names by convention alone, which is exactly the seam
   `telemetry-worker/scripts/smoke-cutover.sh` exists to cover — a mismatch there is silent,
   showing up as a panel that reads zero forever rather than as an error.
-- **Reads rollups, not raw events**, so a chart stays correct for days whose raw rows have
-  been purged. `/api/activation` is the one exception — "did this machine ever run an index"
-  is not a daily aggregate — so it reads raw `events` and is bounded by the retention window,
-  which it reports as `raw_events_from`.
+- **Reads counts the cron has made, not raw events and not `machine_days`**, so a chart
+  stays correct for days whose raw rows have been purged and no page load scans a table
+  that grows with every machine. The activation funnel's "did this machine ever run an
+  index" comes from `machine_first_seen.first_index_day`, which the ingest Worker lowers as
+  each index event is stored and the cron re-derives from raw `events`, counted per cohort.
+- **Its headline is returning machines, not machines seen.** A machine id is minted per home
+  directory, so containers, sandboxes and one-off installs are each a new one: most ids are
+  seen on a single day, and calling them users overstated the number several times over.
 - **Auth is a shared password and a signed cookie**, sized for exactly two people:
   `ADMIN_PASSWORD` + `SESSION_SECRET` as Worker secrets, constant-time compare, HMAC-signed
   cookie with no session store, everything except `/login` and `robots.txt` gated. Rotating

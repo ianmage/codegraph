@@ -17,7 +17,7 @@
  * portable floor, and this is the deeper check where a browser exists.
  */
 
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -176,8 +176,12 @@ const PROBE = `(() => {
       tableHidden: section.querySelector('[data-role="table"]').hidden,
     };
   });
+  const warning = document.getElementById('data-warning');
   return {
     ready: document.body.dataset.ready === 'true',
+    warning: warning.hidden ? null : warning.textContent,
+    customFrom: document.querySelector('[data-role="custom-from"]').value,
+    customTo: document.querySelector('[data-role="custom-to"]').value,
     range: document.getElementById('range-summary').textContent,
     dataThrough: document.getElementById('data-through').textContent,
     refreshed: document.getElementById('refreshed-at').textContent,
@@ -201,7 +205,14 @@ function cleanup() {
       /* already gone */
     }
   }
-  if (profileDir) rmSync(profileDir, { recursive: true, force: true });
+  // The browser can still be writing its profile as it exits, for seconds on a busy
+  // machine. A temp folder left behind is not a failed check: this runs inside
+  // `process.exit`, where a throw used to turn a clean run into exit code 1.
+  try {
+    if (profileDir) rmSync(profileDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    /* the OS clears its temp folder */
+  }
 }
 process.on('exit', cleanup);
 process.on('SIGINT', () => process.exit(130));
@@ -299,17 +310,32 @@ async function main() {
   // The very same registry the page just rendered from, imported here so the
   // expectations cannot drift from the panels under test.
   const { PANELS } = await import(pathToFileURL(join(root, 'public', 'panels.js')).href);
+  const { shortDay } = await import(pathToFileURL(join(root, 'public', 'theme.js')).href);
+  const utcDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+  const today = utcDay(Date.now());
   check(`all ${PANELS.length} panels are on the page`, view.panels.length === PANELS.length, `got ${view.panels.length}`);
-  const broken = view.panels.filter((p) => p.state !== 'ready');
+  // The fixture lives in July, so a range ending today has nothing in it: every
+  // panel should say so plainly, and none should error.
+  const broken = view.panels.filter((p) => p.state !== 'ready' && p.state !== 'empty');
   check(
-    'every panel reached its ready state',
+    'every panel settled without an error',
     broken.length === 0,
     broken.map((p) => `${p.id}: ${p.state} ${p.message}`).join(' | '),
   );
   check('the default range is the 30-day preset', view.selectedPreset === 'Last 30 days', view.selectedPreset);
-  check('the range is stated in the filter row', /Jun|Jul/.test(view.range), view.range);
-  check('the data horizon is stated', view.dataThrough.includes('Jul 10'), view.dataThrough);
+  same('…ending today, not on the last rolled-up day', today, view.customTo);
+  same('…and starting 29 days before', utcDay(Date.now() - 29 * 864e5), view.customFrom);
+  check('the range is stated in the filter row', view.range.includes(shortDay(today)), view.range);
+  check('the rollup horizon is stated', view.dataThrough.includes('Event counts through Jul 10'), view.dataThrough);
+  check('…with yesterday\'s activity beside it', view.dataThrough.includes('0 machines active yesterday'), view.dataThrough);
   check('the refresh time is stated', view.refreshed.startsWith('Last refreshed'), view.refreshed);
+  // Nothing has arrived since the fixture's last day: the page must say so rather
+  // than present July as current.
+  check(
+    'a stalled ingest is called out above the panels',
+    view.warning?.includes('No new events since Jul 10.') === true,
+    String(view.warning),
+  );
 
   // A CSP violation surfaces here as a `security` log entry, which is the point
   // of the check: the page must work under `script-src 'self'` with no inline
@@ -339,10 +365,10 @@ async function main() {
     (await cdp.evaluate(sessionId, 'document.body.dataset.ready === "true"')) === true,
   );
   view = await cdp.evaluate(sessionId, PROBE);
-  const weekly = view.panels.find((p) => p.id === 'daily-production-users');
-  check('a daily line now holds 7 points', weekly.chart?.labels.length === 7, `${weekly.chart?.labels.length}`);
+  same('the range now starts 6 days back', utcDay(Date.now() - 6 * 864e5), view.customFrom);
+  check('…and still ends today', view.customTo === today, view.customTo);
   check('the 7-day preset is marked selected', view.selectedPreset === 'Last 7 days', view.selectedPreset);
-  check('every panel re-rendered cleanly', view.panels.every((p) => p.state === 'ready'));
+  check('every panel re-rendered cleanly', view.panels.every((p) => p.state === 'ready' || p.state === 'empty'));
 
   console.log('\nA custom range works the same way');
   await cdp.evaluate(
@@ -358,6 +384,12 @@ async function main() {
   view = await cdp.evaluate(sessionId, PROBE);
   check('the fixture window is 10 days', view.panels.find((p) => p.id === 'daily-production-users').chart?.labels.length === 10);
   check('no preset stays highlighted', view.selectedPreset === null, view.selectedPreset);
+  const notReady = view.panels.filter((p) => p.state !== 'ready');
+  check(
+    'every panel reached its ready state',
+    notReady.length === 0,
+    notReady.map((p) => `${p.id}: ${p.state} ${p.message}`).join(' | '),
+  );
 
   // -- every panel plots what the API returned ------------------------------
   console.log('\nEvery panel plots the API’s own numbers');
@@ -410,7 +442,9 @@ async function main() {
   // -- a few numbers checked against the fixture by hand --------------------
   console.log('\nSpot checks against the fixture, worked out by hand');
   const byId = Object.fromEntries(view.panels.map((p) => [p.id, p]));
-  same('production users is 11 (m12 is the CI machine)', '11', byId['production-users'].stat);
+  // Machines are counted for the 7-, 14-, 30- and 90-day windows; the fixture's ten days are none of them.
+  same('no machine count is shown for a range that is not a counted window', '—', byId['production-users'].stat);
+  same('the headline tile is users', 'Users', byId['production-users'].title);
   same('installs is 12', '12', byId['installs'].stat);
   same('uninstalls is 2', '2', byId['uninstalls'].stat);
   same('indexing runs is 13', '13', byId['indexing-runs'].stat);
@@ -427,6 +461,32 @@ async function main() {
   same('run length keeps its bucket order', ['<10s', '10-60s', '1-5m', '5m+'], byId['run-length'].chart.labels);
   same('languages lead with typescript', 'typescript', byId.languages.chart.labels[0]);
   check('retention starts at 100%', byId.retention.chart.datasets[0].data[0] === 100);
+
+  console.log('\nPast the rollup\'s last day, lines stop instead of dropping to zero');
+  await cdp.evaluate(
+    sessionId,
+    `document.body.dataset.ready = "";
+     document.querySelector('[data-role="custom-from"]').value = "2026-07-05";
+     document.querySelector('[data-role="custom-to"]').value = "2026-07-14";
+     document.querySelector('[data-role="custom-apply"]').click();`,
+  );
+  await waitFor('the over-the-edge render', async () =>
+    (await cdp.evaluate(sessionId, 'document.body.dataset.ready === "true"')) === true,
+  );
+  const edge = Object.fromEntries((await cdp.evaluate(sessionId, PROBE)).panels.map((p) => [p.id, p]));
+  same(
+    'daily users, and every machine beside them, end in gaps after Jul 10',
+    [
+      [2, 3, 2, 1, 1, 1, null, null, null, null],
+      [2, 3, 2, 1, 1, 1, null, null, null, null],
+    ],
+    edge['daily-production-users'].chart?.datasets.map((d) => d.data),
+  );
+  same(
+    'new installs end in gaps after the newest counted cohort, like the rest',
+    [[2, 0, 0, 1, 2, 0, null, null, null, null]],
+    edge['new-installs'].chart?.datasets.map((d) => d.data),
+  );
 
   // Colour, spacing and label collisions are not things an assertion catches.
   // RENDER_SHOT=/tmp/dash.png npm run smoke:render → look at it.
@@ -451,6 +511,37 @@ async function main() {
   check('no shouty panel titles', capsy.length === 0, capsy.map((p) => p.title).join(', '));
   check('every panel says what it is counting', view.panels.every((p) => p.note.length > 20));
   check('tables start closed', view.panels.every((p) => p.tableHidden));
+
+  // After an outage the cron fills the weeks behind the newest days over several
+  // runs, and a day not counted yet draws as an empty one: the page has to say so.
+  console.log('\nA run that left work for the next is called out');
+  const d1 = (sql) =>
+    execFileSync('npx', ['wrangler', 'd1', 'execute', 'codegraph-telemetry', '--local', '--command', sql], { cwd: root, stdio: 'ignore' });
+  d1(
+    `INSERT INTO rollup_state (key, value, updated_at) VALUES
+       ('last_run', '{"deferred":3,"short_left":23,"days_left":23,"failed":0,"windows_left":0,"cohorts_complete":true}', '2026-07-11T00:41:00.000Z'),
+       ('last_error', '{"at":"2026-07-11T00:41:00.000Z","message":"window count of 2026-07-07: D1_ERROR: D1 DB is overloaded."}', '2026-07-11T00:41:00.000Z')`,
+  );
+  try {
+    await cdp.send('Network.setCacheDisabled', { cacheDisabled: true }, sessionId);
+    await cdp.evaluate(sessionId, `document.body.dataset.ready = ""; document.querySelector('[data-role="refresh"]').click();`);
+    await waitFor('the refreshed render', async () =>
+      (await cdp.evaluate(sessionId, 'document.body.dataset.ready === "true"')) === true,
+    );
+    const after = await cdp.evaluate(sessionId, PROBE);
+    check(
+      'the days not counted yet are named above the panels',
+      after.warning?.includes('Still catching up. 23 days are not counted yet') === true,
+      String(after.warning),
+    );
+    check(
+      'a failed run is named too, though the daily counts are current',
+      after.warning?.includes('The last counting run failed on Jul 11.') === true,
+      String(after.warning),
+    );
+  } finally {
+    d1('DELETE FROM rollup_state');
+  }
 
   return fail;
 }

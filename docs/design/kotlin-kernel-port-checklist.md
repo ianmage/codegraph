@@ -1,5 +1,15 @@
 # Kotlin kernel port (R7b) — the bug-for-bug checklist
 
+**Update (2026-11-19, #3410):** both engines now build fwcd/tree-sitter-kotlin
+main@d6af96d instead of the 0.3.8 tag, unpatched (provenance, measurements and
+what the extractors read differently: `docs/grammars/tree-sitter-kotlin.md`).
+What changes below: an extension receiver is a `receiver_type` node wrapping
+the `user_type` (`getReceiverType` / `receiver_type_of` read it there), the
+same-line `e`-word scanner patch is gone, the one-line-class-body PHANTOM error
+no longer happens (the defer test uses a dangling `x = }` instead), and
+parse-error deferrals fall from the 4.7–8.5% recorded here to near zero. The
+rest of this record describes the port as it was done on 0.3.8.
+
 **Status: PORT COMPLETE (2026-07-20)** — walker `codegraph-kernel/src/kotlin.rs`
 + the vendored-grammar-C build (codegraph-kernel/grammars/kotlin via build.rs
 cc — the mechanism's first use), all gates passed (bump dumps byte-identical
@@ -278,10 +288,18 @@ Hooks PRESENT (port each exactly):
      but createNode's extractModifiers merge still runs, so `expect val` /
      `actual val` DO get decorators. Return true → the dispatcher runs
      `scanFnRefSubtree(node, 0)` (capture-only, halts at nested
-     function/lambda types) and NEVER descends → **property initializers
-     emit NO calls/instantiates refs anywhere** (`val SHARED = WidgetK(0)`
-     → nothing; `by lazy { compute() }` → nothing, the scan halts at the
-     lambda_literal). Consequences pinned in `extract-torture.txt`.
+     function/lambda types) and never descends on its own. **The hook itself
+     then walks the property's RHS under the property's scope** — the named
+     child after the `=` token plus a `property_delegate` — via
+     `ctx.visitFunctionBody`, so `val SHARED = WidgetK(0)`, `val cb =
+     Runnable { hit() }` and `by lazy { compute() }` all emit their calls
+     FROM the property node (Go's #693 initializer walk, ported). The
+     declaration's own children — modifiers, `val`/`var`, the name+type, an
+     extension receiver's type and type parameters, `getter`/`setter` — are
+     NOT walked: a same-line `val c get() = f()` still emits nothing, a
+     next-line accessor still attributes to the class, and a
+     hook-DECLINED destructuring RHS is still invisible.
+     Consequences pinned in `extract-torture.txt`.
   2. **`lambda_literal` after a fun-interface ERROR (:139-143)** and
   3. **fun-interface misparse recovery (:145-214)** (ERROR/
      function_declaration shapes; `isFunInterfaceNode` :46; Pattern 1 walks
@@ -291,6 +309,12 @@ Hooks PRESENT (port each exactly):
      DEFER-SHIELDED in the kernel**: every `fun interface` (either pattern,
      probed) makes the tree `hasError=true`, so the kernel defers the whole
      FILE to wasm before the walker would run. **Do NOT port branches 2-3.**
+     *(2026-09-24: superseded for `fun interface` — the extractor's
+     `preParse` now blanks the `fun` of a `fun interface` declaration,
+     offset-preserving, so such a file parses cleanly and the kernel extracts
+     it; the wasm recovery branches no longer fire for it. The old defer also
+     lost the declaration AFTER the `fun interface` when a doc comment sat
+     between them.)*
      Walker rule: port branch 1 only; a `defer:` on has_error covers the
      rest. (The parity suite still needs a fun-interface fixture asserting
      the kernel defers and the wasm arm serves the pinned output.)
@@ -391,7 +415,7 @@ Hooks ABSENT (the walker must NOT do these): `preParse`, `resolveName`,
 | `anonymous_initializer` (`init { }`) | no branch | recursed → its statements' calls → **`calls` refs FROM THE CLASS node**; its `val` locals → hook 'local' → nothing (pinned: `calls "register" from=class:WidgetK`) |
 | `secondary_constructor` | no branch | **NO constructor node**; recursed → body calls attribute to the CLASS (`calls "log" from=class:WidgetK`); the `constructor_delegation_call`'s value_arguments still feed fn-ref capture |
 | `getter`/`setter` as SIBLINGS (accessor on its own line) | no branch | recursed → accessor-body calls attribute to the CLASS (or file). See §Properties for the sibling/child split |
-| `object_literal` (`object : T { … }` initializer) | no branch anywhere | never a node; see §Body walker for the method-leak quirk |
+| `object_literal` (`object : T { … }` initializer) | no branch anywhere | never a node itself; inside a PROPERTY initializer the hook's walk reaches its `fun`s, which leak out as FUNCTIONS under the property (see §Body walker for the same method-leak quirk) |
 | `file_annotation` (`@file:JvmName("x")`) | no branch | recursed; its value_arguments feed fn-ref capture (string args → nothing). No decorates ref |
 | INSTANTIATION_KINDS (354-361) | **no kotlin member** | extractInstantiation:4610 is **UNREACHABLE** for kotlin — constructor calls `Foo()` are call_expressions → plain `calls` refs named `Foo` (capitalized). Kotlin emits **zero `instantiates` refs**, ever |
 | `impl_item`:1274 / property_signature:1282 / export_statement / swift property:1121 | never | not kotlin node kinds (the swift `property_declaration` branch at 1121-1193 is gated `language === 'swift'` — kotlin property_declarations never enter it) |
@@ -475,7 +499,7 @@ undefined; `: (Int) -> Unit` (function_type) → undefined; **`: T` (generic
 param) → `T`** (leaks as a returnType — preserve); extension receiver types
 never mistaken (they sit BEFORE the params). Methods and functions both.
 
-### extractClass (1679) — and the bodiless-header asymmetry
+### extractClass (1679) — and the class header's code
 
 resolvedBody = resolveBody (class_body by type; null for bodiless). NO
 skipBodilessClass → bodiless classes mint nodes. Extras: docstring,
@@ -486,20 +510,31 @@ extractCsharpPrimaryCtorParamRefs (no-op — needs language csharp… actually
 gated at :5939 by language, cheap early-out) and extractDecoratorsFor
 (§Decorators — the `@MyMarker class` ref). Push, walk, pop.
 
-- **Bodied class: body = class_body → ONLY class_body children are visited.**
-  The `primary_constructor` is a DIRECT child of class_declaration, NOT of
-  class_body → **constructor properties (`class Foo(val a: Int)`) mint NO
-  field nodes, ctor default-value calls emit NOTHING, and `data class`
-  components are invisible** (pinned: DataK has zero members).
-- **Bodiless class: body = the class node itself (1714) → the HEADER children
-  are visited**: the primary_constructor recursion reaches default-value
+- **Bodied class: the header's CODE is walked first, then the class_body
+  children.** `classHeaderCode` (kotlin.ts; kernel `class_header_code`)
+  lists it in source order: each `class_parameter`'s default (the named
+  child after `=`), each delegation_specifier's `constructor_invocation`
+  `value_arguments`, and each `explicit_delegation`'s delegate (the named
+  child after `by`). Each goes through visitNode with the class on top →
+  **`calls` refs from the CLASS node**, fn-ref capture in super-ctor
+  arguments, an object expression delegate → an anonymous class. Before
+  this walk a bodied class's header emitted ONLY its extends refs; under
+  tree-sitter-kotlin 0.3.8 a class written `I by X() {` looked bodiless (the
+  body parsed as X's trailing lambda), the only way such header calls ever
+  linked, and #3410's grammar update undid that. The `primary_constructor`
+  is still otherwise unwalked → **constructor properties (`class Foo(val a:
+  Int)`) mint NO field nodes and `data class` components are invisible**
+  (pinned: DataK has zero members).
+- **Bodiless class: body = the class node itself (1714) → EVERY header child
+  is visited**: the primary_constructor recursion reaches default-value
   `call_expression`s → **`calls` refs from the CLASS node**, and
   delegation_specifier recursion reaches super-ctor argument calls too.
   Ground truth (`extract-bodiless.txt`): `class Bodiless(val b: Int =
   initB()) : Base(readCfg2())` → extends `Base` + calls `initB` + calls
-  `readCfg2`, all from class:Bodiless; the IDENTICAL bodied class emits
-  ONLY extends `Base`. Reproduce the asymmetry exactly; also note the
-  header's value_arguments feed fn-ref capture in the bodiless case only.
+  `readCfg2`, all from class:Bodiless — now the same for the bodied class.
+  What only the bodiless walk reaches is the class's own annotations'
+  arguments (`@Deprecated("…", ReplaceWith("x"))` → calls `ReplaceWith`)
+  and those of its constructor parameters.
 - Class-body members: hook properties (fields/constants), function_
   declarations → extractMethod, nested class/object/enum → their branches,
   `getter`/`setter` siblings + `anonymous_initializer` + `secondary_
@@ -514,6 +549,8 @@ gated at :5939 by language, cheap early-out) and extractDecoratorsFor
 - extractEnum (1914): body REQUIRED (resolveBody finds `enum_class_body`) —
   a bodiless enum would mint nothing (doesn't occur). docstring, visibility,
   isExported undefined. extractInheritance (enum delegation_specifiers).
+  The header's code (`classHeaderCode`: `enum class E(val v: Int = f())`)
+  is walked with the enum pushed, before the body.
   Body loop (1941-1950): `enum_entry` ∈ enumMemberTypes →
   extractEnumMembers(entry); everything else (function_declaration after the
   `;`, companion_object, secondary constructors) → visitNode with the enum
@@ -659,7 +696,8 @@ refs — kotlin emits NO instantiates, §dispatch table); backticked
 ### Static-member / value-read refs (4750-4808) — kotlin IS in STATIC_MEMBER_LANGS (345-347)
 
 Called ONLY from the body walker (5218) — top-level/class-scope reads emit
-nothing (hook-consumed property initializers doubly so).
+nothing — EXCEPT a property initializer, which the hook now walks through
+visitFunctionBody under the property's own scope (§Properties).
 `navigation_expression` ∈ MEMBER_ACCESS_TYPES (326). Mechanics:
 
 - callee-of-call skip (4772-4778): parent ∈ callTypes AND parent.namedChild(0)
@@ -716,7 +754,9 @@ namedChildren — kotlin's `delegation_specifier`s are direct children
 (probed; no wrapper node). Per specifier:
 
 - userType = find direct `user_type`; ctorInv = find direct
-  `constructor_invocation`; target = userType ?? ctorInv; none → skip.
+  `constructor_invocation`; delegated = the direct `explicit_delegation`'s
+  `user_type` (`I by impl`); target = userType ?? ctorInv ?? delegated; none
+  → skip (a function-type delegation, `(Int) -> Unit by f`, names no class).
 - typeId: user_type → its FIRST `type_identifier` (?? itself);
   constructor_invocation → its user_type's FIRST type_identifier (?? the
   user_type ?? the invocation).
@@ -727,9 +767,10 @@ namedChildren — kotlin's `delegation_specifier`s are direct children
   → ref named `com`** (first type_identifier of the multi-segment
   user_type — pinned); generic supertype `Comparable<SubK>` → `Comparable`
   (type_arguments' identifiers aren't direct children); **`by`-delegation
-  (`: Drawable by d`) emits NOTHING** — the specifier's only child is
-  `explicit_delegation` and the direct-child finds miss (pinned:
-  DelegatedImpl has zero extends).
+  (`: Drawable by d`) emits `extends Drawable`** from its
+  `explicit_delegation`'s user_type, which the resolver promotes to
+  `implements` against an interface (the direct-child finds used to miss it,
+  and DelegatedImpl had zero extends).
 - Runs for classes, objects (extraClassNodeTypes → extractClass), interfaces,
   enums. `object Add : SealedOp()` → extends SealedOp ✓. Anonymous
   `object_literal`s never reach it (no class node).
@@ -850,12 +891,13 @@ unwrap/ungatedModes/addressOfOnly.
 - Capture points: visitNode:990 (top-level/class-scope call args),
   visitFunctionBody:5137, scanFnRefSubtree (hook-consumed property
   subtrees — `val x = register(::f)` captures via the inner
-  value_arguments; **the scan halts at `lambda_literal` (610), so refs
-  inside `by lazy { }`/trailing lambdas under a hook-consumed property are
-  NOT captured**). **NOT captured anywhere: property/local initializer
-  callable refs (`val m = ::caller`, `val bound = w::render`) — kotlin's
-  dispatch has NO property_declaration/varinit key** (unlike SWIFT_SPEC —
-  do not borrow it). Pinned: torture emits exactly three function_refs —
+  value_arguments; **the scan halts at `lambda_literal` (610)**, but the
+  hook's own initializer walk (§Properties) covers the same subtree with the
+  PROPERTY on the stack, so refs inside `by lazy { }`/trailing lambdas are
+  captured there — a shallow `::ref` reachable by BOTH is emitted twice, once
+  from the class and once from the property). **NOT captured anywhere:
+  local initializer callable refs — kotlin's dispatch has NO
+  property_declaration/varinit key** (unlike SWIFT_SPEC — do not borrow it). Pinned: torture emits exactly three function_refs —
   `topLevel` (definedHere), `OtherClass::handle`, `this.caller`.
 - Flush gate (639-728): generated-file skip; `this.`-prefixed +
   `::`-containing candidates always flush; bare names need definedHere
@@ -1039,7 +1081,7 @@ unwrap/ungatedModes/addressOfOnly.
    `Unit` / nullable / lambda return / `: T` generic leak; `expect fun`
    (bodiless + dec) / `actual fun`; tailrec self-call in expression body;
    top-level `val`/`var`/`const val`/`by lazy {}` (constant/variable kinds,
-   NO initializer refs, NO capture inside the delegate lambda) +
+   initializer + delegate refs attributed TO the property) +
    **destructuring (`val (a,b)` → nothing, both scopes)** + next-line-getter
    top-level `val` (getter calls → file/namespace); class with primary ctor
    (props invisible, defaults not walked), class-body val/var/computed
